@@ -29,3 +29,57 @@ target_include_directories(m1-audio PRIVATE "${STAGING}/usr/include")
 target_link_options(m1-audio PRIVATE "-Wl,-rpath-link,${STAGING}/usr/lib")
 target_link_libraries(m1-audio PRIVATE "${STAGING}/usr/lib/libasound.so")
 set_target_properties(m1-audio PROPERTIES SKIP_BUILD_RPATH TRUE)
+
+#recorder.c
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+
+add_executable(m2-recorder
+  m2/recorder.c
+  m2/video_capture.c
+  m2/audio_capture.c
+  m2/video_queue.c
+  m2/mp4_segmenter.c
+  m2/wav_segmenter.c
+  m2/session_store.c
+)
+
+target_compile_features(m2-recorder PRIVATE c_std_11)
+target_compile_definitions(m2-recorder PRIVATE ISP_HW_V30 RKPLATFORM UAPI2)
+
+target_include_directories(m2-recorder PRIVATE
+  "${MEDIA}/include"
+  "${STAGING}/usr/include"
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minimp4"
+)
+
+foreach(dir rkaiq rkaiq/uAPI2 rkaiq/common rkaiq/xcore
+            rkaiq/iq_parser rkaiq/iq_parser_v2 rkaiq/algos)
+  target_include_directories(m2-recorder PRIVATE "${MEDIA}/include/${dir}")
+endforeach()
+
+target_link_directories(m2-recorder PRIVATE "${MEDIA}/lib")
+target_link_options(m2-recorder PRIVATE
+  "-Wl,-rpath-link,${MEDIA}/lib"
+  "-Wl,-rpath-link,${STAGING}/usr/lib"
+)
+
+target_link_libraries(m2-recorder PRIVATE
+  rockit
+  rockchip_mpp
+  rkaiq
+  "${STAGING}/usr/lib/libasound.so"
+  "${STAGING}/usr/lib/libcrypto.so"
+  "${STAGING}/usr/lib/libjson-c.so"
+  Threads::Threads
+)
+
+set_target_properties(m2-recorder PROPERTIES SKIP_BUILD_RPATH TRUE)
+
+add_executable(m2-video-queue-test
+  m2/video_queue.c
+  m2/video_queue_test.c
+)
+
+target_compile_features(m2-video-queue-test PRIVATE c_std_11)
+target_link_libraries(m2-video-queue-test PRIVATE Threads::Threads)
