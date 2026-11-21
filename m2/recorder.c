@@ -1,5 +1,6 @@
 #include "recorder.h"
 #include "session_store.h"
+#include "control.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -60,12 +61,16 @@ static void *audio_thread(void *arg)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "serve") == 0)
+        return control_serve();
+
     if ((argc != 6 && argc != 8) || strcmp(argv[1], "record") != 0 ||
         strcmp(argv[2], "--seconds") != 0 || strcmp(argv[4], "--mic") != 0 ||
         (strcmp(argv[5], "0") != 0 && strcmp(argv[5], "1") != 0) ||
         (argc == 8 && strcmp(argv[6], "--reserve-mib") != 0))
     {
         fprintf(stderr, "Usage: %s record --seconds N --mic 0|1 [--reserve-mib N]\n", argv[0]);
+        fprintf(stderr, "       %s serve\n", argv[0]);
         return 2;
     }
 

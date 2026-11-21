@@ -42,6 +42,8 @@ add_executable(m2-recorder
   m2/mp4_segmenter.c
   m2/wav_segmenter.c
   m2/session_store.c
+  m2/control_server.c
+  m2/control_io.c
 )
 
 target_compile_features(m2-recorder PRIVATE c_std_11)
@@ -75,6 +77,13 @@ target_link_libraries(m2-recorder PRIVATE
 )
 
 set_target_properties(m2-recorder PROPERTIES SKIP_BUILD_RPATH TRUE)
+
+add_executable(m2-ctl m2/m2_ctl.c m2/control_io.c)
+target_compile_features(m2-ctl PRIVATE c_std_11)
+target_include_directories(m2-ctl PRIVATE "${STAGING}/usr/include")
+target_link_options(m2-ctl PRIVATE "-Wl,-rpath-link,${STAGING}/usr/lib")
+target_link_libraries(m2-ctl PRIVATE "${STAGING}/usr/lib/libjson-c.so")
+set_target_properties(m2-ctl PROPERTIES SKIP_BUILD_RPATH TRUE)
 
 add_executable(m2-video-queue-test
   m2/video_queue.c
