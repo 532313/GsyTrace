@@ -95,3 +95,4 @@ target_link_libraries(m2-video-queue-test PRIVATE Threads::Threads)
 
 include(m2/ui/m2-ui.cmake)
 include(m2/ui/m2-ui-link.cmake)
+include(m3/m3.cmake)
