@@ -1,0 +1,27 @@
+#!/bin/sh
+# Install only. use-release performs the separate, reversible activation.
+set -eu
+v=${1:?usage: install-release VERSION EXPECTED_SHA256 package.tar.gz}
+sha=${2:?missing expected SHA256}
+pkg=${3:?missing local package}
+case "$v" in ''|*[!0-9.rc-]*|.*|-*) exit 2;; esac
+case "$(uname -m)" in armv7*|armv6*) role=rv1106;; aarch64) role=rk3576;; *) echo "unsupported board"; exit 2;; esac
+[ "$(basename "$pkg")" = "gsytrace-$role-$v.tar.gz" ] || { echo "wrong board or version"; exit 2; }
+[ "$(sha256sum "$pkg" | cut -d ' ' -f 1)" = "$sha" ] || { echo "archive SHA-256 mismatch"; exit 1; }
+base=/opt/gsytrace
+mkdir -p "$base/releases"
+exec 8>"$base/switch.lock"
+flock -x 8
+tmp=$(mktemp -d "$base/releases/.stage.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+gunzip -c "$pkg" | tar xf - -C "$tmp"
+dir="$tmp/$v"
+[ "$(cat "$dir/ROLE")" = "$role" ] && [ "$(cut -d ' ' -f1 "$dir/RELEASE")" = "$v" ] || exit 1
+(cd "$dir" && sha256sum -c FILES.sha256 >/dev/null)
+if [ -e "$base/releases/$v" ]; then
+    cmp "$dir/FILES.sha256" "$base/releases/$v/FILES.sha256"
+    (cd "$base/releases/$v" && sha256sum -c FILES.sha256 >/dev/null)
+else
+    mv -T "$dir" "$base/releases/$v"
+fi
+echo "INSTALLED $role $v $sha"
