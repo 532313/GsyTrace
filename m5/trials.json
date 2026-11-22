@@ -1,0 +1,5 @@
+[
+  {"trial": 1, "sid": "ba9326d7-d0a2-4b3c-b853-f29406e6d2f4", "audio_seq": 7, "target_us": 75451000},
+  {"trial": 2, "sid": "e548eb03-3b2b-4ff3-8f11-4105cd6c3490", "audio_seq": 2, "target_us": 27426000},
+  {"trial": 3, "sid": "8abc2bfe-9b0a-46b7-937e-c69205277f3d", "audio_seq": 2, "target_us": 20906000}
+]
