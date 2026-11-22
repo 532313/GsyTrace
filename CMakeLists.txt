@@ -79,6 +79,9 @@ target_link_libraries(m2-recorder PRIVATE
 set_target_properties(m2-recorder PROPERTIES SKIP_BUILD_RPATH TRUE)
 
 add_executable(m2-ctl m2/m2_ctl.c m2/control_io.c)
+if(DEFINED GSY_RELEASE_ID)
+  target_compile_definitions(m2-ctl PRIVATE GSY_RELEASE_ID="${GSY_RELEASE_ID}")
+endif()
 target_compile_features(m2-ctl PRIVATE c_std_11)
 target_include_directories(m2-ctl PRIVATE "${STAGING}/usr/include")
 target_link_options(m2-ctl PRIVATE "-Wl,-rpath-link,${STAGING}/usr/lib")

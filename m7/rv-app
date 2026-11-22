@@ -1,0 +1,77 @@
+#!/bin/sh
+set -eu
+HERE=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
+RUN=/tmp/gsytrace-release
+mkdir -p "$RUN"
+exec 9>"$RUN/control.lock"
+flock -x 9
+HOST=192.168.1.62
+SYNC_PORT=18865
+PLAY_PORT=18878
+DATA=/mnt/sdcard/gsytrace-m2
+DEVICE=rv1106-01
+if [ -f /etc/gsytrace/edge.conf ]; then . /etc/gsytrace/edge.conf; fi
+owned() {
+    [ -s "$RUN/$1.pid" ] || return 1
+    pid=$(cat "$RUN/$1.pid")
+    case "$pid" in ''|*[!0-9]*) return 1;; esac
+    [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$HERE/bin/$1" ]
+}
+spawn() {
+    name=$1; shift
+    if owned "$name"; then return; fi
+    if pidof "$name" >/dev/null 2>&1; then echo "$name already running outside this release" >&2; return 1; fi
+    nohup "$HERE/bin/$name" "$@" 8>&- 9>&- </dev/null >"$RUN/$name.log" 2>&1 &
+    echo "$!" >"$RUN/$name.pid"
+    sleep 1
+    owned "$name" || { cat "$RUN/$name.log" >&2; return 1; }
+}
+halt() {
+    name=$1
+    if ! owned "$name"; then return 0; fi
+    kill -TERM "$pid"
+    for n in $(seq 1 35); do
+        if ! owned "$name"; then return 0; fi
+        sleep 1
+    done
+    echo "still running: $name" >&2
+    return 1
+}
+status() {
+    cat "$HERE/RELEASE"
+    for n in m2-recorder m3-sync m3-originals; do
+        owned "$n" || { echo "$n missing" >&2; return 1; }
+        echo "$n $pid $(readlink "/proc/$pid/exe")"
+    done
+    if owned m2-ui; then echo "screen=record pid=$pid"; elif owned m6-player; then echo "screen=play pid=$pid"; fi
+    "$HERE/bin/m2-ctl" status
+}
+idle() {
+    if owned m2-recorder; then
+        reply=$("$HERE/bin/m2-ctl" status)
+        if ! echo "$reply" | grep -Eq '"state"[[:space:]]*:[[:space:]]*"IDLE"'; then
+            echo "finish the current recording first: $reply" >&2
+            return 1
+        fi
+    fi
+}
+screen() {
+    if owned "$1"; then return; fi
+    if fuser /dev/fb0 >/dev/null 2>&1; then echo "framebuffer busy" >&2; return 1; fi
+    spawn "$@"
+}
+case "${1:-}" in
+    start)
+        grep -q ' /mnt/sdcard ' /proc/mounts || { echo "SD not mounted"; exit 1; }
+        mkdir -p "$DATA"
+        spawn m2-recorder serve
+        spawn m3-sync --watch "ws://$HOST:$SYNC_PORT/sync" "$DEVICE" "$DATA"
+        spawn m3-originals "ws://$HOST:$SYNC_PORT/originals" "$DEVICE" "$DATA"
+        if ! owned m6-player; then screen m2-ui; fi
+        status ;;
+    stop) idle; halt m2-ui; halt m6-player; halt m3-sync; halt m3-originals; halt m2-recorder ;;
+    play) idle; halt m2-ui; screen m6-player "$HOST" "$PLAY_PORT" ;;
+    screen) halt m6-player; screen m2-ui ;;
+    status) status ;;
+    *) echo "usage: rv-app start|stop|status|play|screen" >&2; exit 2 ;;
+esac

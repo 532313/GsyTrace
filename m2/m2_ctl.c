@@ -36,6 +36,12 @@ static const char *make_request(int argc, char **argv, char *buffer, size_t capa
 
 int main(int argc, char **argv)
 {
+#ifdef GSY_RELEASE_ID
+    if (argc == 2 && strcmp(argv[1], "--version") == 0) {
+        puts(GSY_RELEASE_ID);
+        return 0;
+    }
+#endif
     char request[128];
     const char *command = make_request(argc, argv, request, sizeof(request));
     if (!command)

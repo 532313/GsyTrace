@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+src=$(git rev-parse --show-toplevel)
+cd "$src"
+[[ -z $(git status --porcelain --untracked-files=all) ]] || { echo "a clean checkout is required" >&2; exit 2; }
+out=$(realpath -m "${1:?supply an empty output directory outside the checkout}")
+case "$out/" in "$src/"*) echo "output must be outside checkout" >&2; exit 2;; esac
+mkdir -p "$out"
+[[ -z $(ls -A "$out") ]] || { echo "output directory is not empty" >&2; exit 2; }
+id=$(git rev-parse HEAD)
+version=$(cat m7/VERSION)
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]
+export SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
+export LC_ALL=C TZ=UTC
+sdk=${GSY_SDK_ROOT:-/home/guan/luckfox-pico}
+lv=${GSY_LVGL_ROOT:-/home/guan/lv_port_linux/lvgl}
+asio=${GSY_ASIO_INCLUDE:-/home/guan/EchoTrace/build/deps/asio/asio/include}
+tc="$sdk/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf/bin/arm-rockchip830-linux-uclibcgnueabihf"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+{
+    echo "commit=$id release=$version clean=yes"
+    git -C "$sdk" rev-parse HEAD
+    git -C "$lv" rev-parse HEAD
+    "$tc-gcc" --version | head -1
+    cmake --version | head -1
+    sha256sum "$tc-gcc" "$tc-g++" "$tc-strip" "$sdk"/output/out/media_out/lib/{librockit,librockchip_mpp,librkaiq}.so
+    grep 'define ASIO_VERSION ' "$asio/asio/version.hpp"
+} | tee "$out/build-inputs.log"
+opts=(-DCMAKE_TOOLCHAIN_FILE="$src/cmake/rv1106-toolchain.cmake" -DCMAKE_C_COMPILER="$tc-gcc" -DCMAKE_CXX_COMPILER="$tc-g++" -DCMAKE_ASM_COMPILER="$tc-gcc" -DCMAKE_BUILD_TYPE=Release -DGSY_SDK_ROOT="$sdk" -DGSY_LVGL_ROOT="$lv")
+maps="-ffile-prefix-map=$src=/src -ffile-prefix-map=$work=/build"
+opts+=("-DCMAKE_C_FLAGS=$maps" "-DCMAKE_CXX_FLAGS=$maps")
+cmake -S . -B "$work/main" "${opts[@]}" -DGSY_BUILD_M2_UI=ON -DGSY_BUILD_M3=ON -DGSY_ASIO_INCLUDE="$asio" -DGSY_RELEASE_ID="$version+$id"
+cmake --build "$work/main" -j"${JOBS:-6}" --target m2-recorder m2-ctl m2-ui m3-sync m3-originals m3-catalog
+cmake -S m6 -B "$work/player" "${opts[@]}" -DGSY_PROJECT="$src"
+cmake --build "$work/player" -j"${JOBS:-6}" --target m6-player
+wheel=m7/vendor/websockets-13.1-py3-none-any.whl
+echo "a9a396a6ad26130cdae92ae10c36af09d9bfe6cafe69670fd3b6da9b07b4044f  $wheel" | sha256sum -c -
+for role in rv1106 rk3576; do
+    dir="$work/$role/$version"
+    mkdir -p "$dir"
+    echo "$role" > "$dir/ROLE"
+    printf '%s %s\n' "$version" "$id" > "$dir/RELEASE"
+    install -m755 m7/use-release "$dir/"
+    if [[ $role == rv1106 ]]; then
+        mkdir "$dir/bin"
+        for n in m2-recorder m2-ctl m2-ui m3-sync m3-originals m3-catalog; do
+            install "$work/main/$n" "$dir/bin/"
+        done
+        install "$work/player/m6-player" "$dir/bin/"
+        "$tc-strip" --strip-unneeded "$dir"/bin/*
+        for elf in "$dir"/bin/*; do
+            file "$elf" | tee -a "$out/elf.log"
+            "$tc-readelf" -l "$elf" | grep -F /lib/ld-uClibc.so.0 >/dev/null
+            "$tc-readelf" -d "$elf" | grep NEEDED >>"$out/elf.log"
+        done
+        install -m755 m7/rv-app "$dir/"
+    else
+        for m in m3 m4 m5 m6; do
+            mkdir "$dir/$m"
+            cp "$m"/*.py "$dir/$m/"
+        done
+        cp m3/requirements.txt "$dir/m3/"
+        cp m5/*.json "$dir/m5/"
+        python3 -m zipfile -e "$wheel" "$dir/vendor"
+        PYTHONPYCACHEPREFIX="$work/pycache" python3 -m compileall -q "$dir"
+        install -m755 m7/hub-start "$dir/"
+        cp m7/gsytrace@.service m7/hub-check.py "$dir/"
+    fi
+    (cd "$dir"; find . -type f ! -name FILES.sha256 -print0 | sort -z | xargs -0 sha256sum >FILES.sha256)
+    tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' -C "$work/$role" -cf - "$version" | gzip -n >"$out/gsytrace-$role-$version.tar.gz"
+done
+(cd "$out"; sha256sum *.tar.gz >SHA256SUMS)

@@ -1,0 +1,44 @@
+#!/bin/sh
+# Call the copy in the release you want to activate.
+set -eu
+target=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
+base=/opt/gsytrace
+[ "$(dirname "$target")" = "$base/releases" ] || { echo "extract under $base/releases" >&2; exit 2; }
+role=$(cat "$target/ROLE")
+case "$role" in rv1106|rk3576) ;; *) exit 2;; esac
+exec 8>"$base/switch.lock"
+flock -x 8
+(cd "$target" && sha256sum -c FILES.sha256 >/dev/null)
+old=$(readlink -f "$base/current" || :)
+[ -d "$old" ] || old=
+if [ -n "$old" ]; then
+    [ "$(dirname "$old")" = "$base/releases" ] && [ "$(cat "$old/ROLE")" = "$role" ] || exit 2
+fi
+point() {
+    ln -s "$1" "$base/.next.$$"
+    mv -fT "$base/.next.$$" "$base/current"
+}
+units="gsytrace@sync.service gsytrace@playback.service"
+up() {
+    if [ "$role" = rv1106 ]; then "$1/rv-app" start; return; fi
+    install -m 644 "$1/gsytrace@.service" /etc/systemd/system/gsytrace@.service &&
+        systemctl daemon-reload && systemctl start $units &&
+        systemctl is-active --quiet gsytrace@sync.service &&
+        systemctl is-active --quiet gsytrace@playback.service &&
+        (set -a; if [ -f /etc/gsytrace/hub.conf ]; then . /etc/gsytrace/hub.conf; fi; /usr/bin/python3 -B "$1/hub-check.py")
+}
+down() {
+    if [ "$role" = rv1106 ]; then "$1/rv-app" stop; else systemctl stop $units; fi
+}
+trap 'rm -f "$base/.next.$$"' EXIT
+if [ "$old" = "$target" ]; then up "$target"; exit; fi
+if [ -n "$old" ]; then down "$old"; fi
+point "$target"
+if up "$target"; then
+    echo "ACTIVE $(cat "$target/RELEASE") previous=${old:-none}"
+else
+    echo "startup failed; restoring previous release" >&2
+    down "$target" || exit 1
+    if [ -n "$old" ]; then point "$old"; up "$old"; else unlink "$base/current"; fi
+    exit 1
+fi

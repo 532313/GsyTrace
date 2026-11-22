@@ -1,0 +1,24 @@
+[Unit]
+Description=GsyTrace %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=gsytrace
+StateDirectory=gsytrace
+StateDirectoryMode=0750
+WorkingDirectory=/opt/gsytrace/current
+EnvironmentFile=-/etc/gsytrace/hub.conf
+ExecStart=/opt/gsytrace/current/hub-start %i
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
