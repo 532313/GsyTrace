@@ -47,6 +47,13 @@ static const uint8_t *slot(int index) { return s.blob+HEADER+(size_t)index*RECOR
 static void close_audio(void) {
     if(s.pcm) { snd_pcm_drop(s.pcm); snd_pcm_close(s.pcm); s.pcm=NULL; }
 }
+static void release_clip(void) {
+    if(s.blob) munmap(s.blob,s.size);
+    s.blob=NULL;
+    s.size=0;
+    s.count=0;
+    s.offset=0;
+}
 static void fail(const char *message) {
     close_audio(); s.phase=FAILED; s.error=1;
     fprintf(stderr,"M6_ERROR %s\n",message);
@@ -82,12 +89,13 @@ static int load_clip(void) {
     }
     uint32_t n=u32(hdr+16);
     if(n<FPS || n>30*FPS || st.st_size!=HEADER+(off_t)n*RECORD) {close(fd);return -1;}
-    s.size=(size_t)st.st_size;
-    void *p=mmap(NULL,s.size,PROT_READ,MAP_PRIVATE,fd,0);
+    size_t size=(size_t)st.st_size;
+    void *p=mmap(NULL,size,PROT_READ,MAP_PRIVATE,fd,0);
     close(fd);
     if(p==MAP_FAILED) return -1;
-    s.blob=p; s.count=(int)n; s.offset=u64(hdr+24);
+    s.blob=p; s.size=size; s.count=(int)n; s.offset=u64(hdr+24);
     lv_slider_set_range(s.bar,0,s.count-1);
+    lv_obj_remove_state(s.bar,LV_STATE_DISABLED);
     return 0;
 }
 static int start_audio(void) {
@@ -107,33 +115,44 @@ static void start_at(int index, const char *reason, uint64_t requested) {
     fprintf(s.log,"START %s slot=%d monotonic_us=%" PRIu64 "\n",reason,index,requested);
     lv_label_set_text(s.status,reason);
 }
-static void record_mic(void) {
-    s.mic_pid=fork();
-    if(s.mic_pid==0) {
+static int record_mic(void) {
+    pid_t pid=fork();
+    if(pid<0) return -1;
+    if(pid==0) {
         execlp("arecord","arecord","-q","-D","plughw:0,0","-f","S16_LE","-r","16000",
                "-c","2","-d","10","-t","wav",s.micfile,(char *)NULL);
         _exit(127);
     }
+    s.mic_pid=pid;
     fprintf(s.log,"MIC pid=%d start_us=%" PRIu64 "\n",(int)s.mic_pid,now_us());
+    return 0;
+}
+static void stop_fetch(void) {
+    if(s.fetch_pid<=0) return;
+    /* The download is disposable. Kill it even if it has not executed wget yet. */
+    kill(s.fetch_pid,SIGKILL);
+    while(waitpid(s.fetch_pid,NULL,0)<0 && errno==EINTR) {}
+    s.fetch_pid=0;
+    unlink(s.clip);
 }
 static void play(lv_event_t *e) {
     (void)e;
-    if(s.phase==FETCHING) return;
-    uint64_t request=now_us();
-    if(s.blob) {start_at(0,"Replay",request);return;}
-    s.request=request;
+    s.request=now_us();
+    stop_fetch();
+    close_audio();
+    release_clip();
+    lv_obj_add_state(s.bar,LV_STATE_DISABLED);
+    lv_slider_set_value(s.bar,0,LV_ANIM_OFF);
+    memset(pixels,0,sizeof(pixels));
+    lv_obj_invalidate(s.canvas);
+    if(unlink(s.clip)<0 && errno!=ENOENT) {fail("remove previous clip");return;}
     s.fetch_pid=fork();
     if(s.fetch_pid==0) {
         execlp("wget","wget","-q","-O",s.clip,s.url,(char *)NULL);
         _exit(127);
     }
-    if(s.fetch_pid<0) {fail("fork wget");return;}
+    if(s.fetch_pid<0) {s.fetch_pid=0;fail("fork wget");return;}
     s.phase=FETCHING; lv_label_set_text(s.status,"Loading original...");
-}
-static void stop_fetch(void) {
-    if(s.fetch_pid>0) {
-        kill(s.fetch_pid,SIGTERM);waitpid(s.fetch_pid,NULL,0);s.fetch_pid=0;
-    }
 }
 static void stop(lv_event_t *e) {
     (void)e;stop_fetch();close_audio();s.phase=IDLE;
@@ -221,15 +240,17 @@ static void tick(lv_timer_t *timer) {
     if(s.phase==FETCHING) {
         int result;
         pid_t done=waitpid(s.fetch_pid,&result,WNOHANG);
+        if(done<0 && errno==EINTR) return;
         if(done==0) {
             if(now_us()-s.request>150000000) {stop_fetch();fail("download timeout");}
             return;
         }
         s.fetch_pid=0;
         if(done<0 || !WIFEXITED(result) || WEXITSTATUS(result) || load_clip()<0) {
+            unlink(s.clip);
             fail("download or clip format");return;
         }
-        if(s.mic) record_mic();
+        if(s.mic && !s.mic_pid && record_mic()<0) {fail("fork arecord");return;}
         start_at(0,"Play",s.request);
     }
     if(s.phase!=PLAYING) return;
@@ -247,7 +268,7 @@ static void tick(lv_timer_t *timer) {
     }
     if(played>=(s.count-s.base)*NSAMP) {
         summary();
-        if(s.bench && s.stage==0) {s.stage=1;play(NULL);}
+        if(s.bench && s.stage==0) {s.stage=1;start_at(0,"Replay",now_us());}
         else if(s.bench) raise(SIGTERM);
     }
 }
@@ -282,6 +303,7 @@ int main(int argc,char **argv) {
     lv_obj_set_pos(s.canvas,LEFT,TOP);
     s.status=lv_label_create(screen);lv_label_set_text(s.status,"Ready");lv_obj_set_pos(s.status,18,113);
     s.bar=lv_slider_create(screen);lv_obj_set_size(s.bar,280,16);lv_obj_set_pos(s.bar,20,152);
+    lv_obj_add_state(s.bar,LV_STATE_DISABLED);
     lv_obj_add_event_cb(s.bar,seek,LV_EVENT_RELEASED,NULL);
     button(screen,"Play",44,play);button(screen,"Stop",180,stop);
     lv_refr_now(NULL);
@@ -293,7 +315,7 @@ int main(int argc,char **argv) {
         int status=0;
         if(waitpid(s.mic_pid,&status,0)<0 || !WIFEXITED(status) || WEXITSTATUS(status)) s.error=1;
     }
-    if(s.blob) munmap(s.blob,s.size);
+    release_clip();
     munmap(s.fb,s.fb_size);ui_platform_close();fclose(s.log);
     printf("RESULTS %s exit=%d\n",s.directory,s.error);
     return s.error;

@@ -3,7 +3,6 @@ import asyncio
 import json
 import os
 import sys
-import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -18,14 +17,12 @@ async def ready():
         reply = json.loads(await asyncio.wait_for(sock.recv(), 2))
         if reply != {"v": 1, "type": "hello_ack", "device_id": "release-check"}:
             raise ValueError("unexpected hello_ack")
-    # Check routing without fetching personal footage or needing a connected Edge.
-    try:
-        urllib.request.urlopen(f"http://{host}:{os.getenv('PLAY_PORT','18878')}/", timeout=2)
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            return
-        raise
-    raise ValueError("unexpected playback route")
+    # Check routing without fetching footage or needing a connected Edge.
+    url = f"http://{host}:{os.getenv('PLAY_PORT','18878')}/api/sessions"
+    with urllib.request.urlopen(url, timeout=2) as response:
+        catalog = json.load(response)
+    if not isinstance(catalog.get("sessions"), list) or not isinstance(catalog.get("selected"), dict):
+        raise ValueError("unexpected playback catalog")
 
 
 async def main():
