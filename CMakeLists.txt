@@ -92,3 +92,6 @@ add_executable(m2-video-queue-test
 
 target_compile_features(m2-video-queue-test PRIVATE c_std_11)
 target_link_libraries(m2-video-queue-test PRIVATE Threads::Threads)
+
+include(m2/ui/m2-ui.cmake)
+include(m2/ui/m2-ui-link.cmake)
