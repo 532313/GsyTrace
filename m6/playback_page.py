@@ -1,11 +1,11 @@
-"""The Hub's same-origin control page for the RV1106 player."""
+"""The Hub's same-origin controls for playback and single-frame inference."""
 
 PLAYBACK_PAGE = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GsyTrace 小屏回放</title>
+<title>GsyTrace 回放与图注</title>
 <style>
   :root { color-scheme: light; font-family: Inter, "PingFang SC", "Microsoft YaHei", sans-serif;
     line-height: 1.55; background: #f1f5f2; color: #152b23; }
@@ -13,7 +13,9 @@ PLAYBACK_PAGE = r"""<!doctype html>
   body { margin: 0; }
   main { max-width: 760px; margin: 0 auto; padding: 40px 20px; }
   h1 { margin: 0 0 20px; font-size: clamp(1.6rem, 5vw, 2.3rem); letter-spacing: -.02em; }
-  form { padding: clamp(18px, 4vw, 30px); border: 1px solid #cad8cf; border-radius: 12px; background: white; }
+  .panel { padding: clamp(18px, 4vw, 30px); border: 1px solid #cad8cf; border-radius: 12px; background: white; }
+  .panel + .panel { margin-top: 16px; }
+  h2 { margin: 0 0 14px; font-size: 1.25rem; }
   fieldset { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
   label, legend { font-weight: 650; }
   select { display: block; width: 100%; min-height: 44px; margin: 8px 0 0; padding: 8px 10px;
@@ -30,21 +32,34 @@ PLAYBACK_PAGE = r"""<!doctype html>
   button:hover:not(:disabled) { background: #0d543d; }
   button:disabled { background: #687e72; cursor: default; }
   :focus-visible { outline: 3px solid #14684d; outline-offset: 3px; }
-  #feedback { margin: 0; color: #2c674d; }
-  #feedback[data-error] { color: #942e28; }
+  [role=status] { margin: 0; color: #2c674d; }
+  [role=status][data-error] { color: #942e28; }
   #active { margin: 16px 0 0; overflow-wrap: anywhere; color: #486256; }
+  .frame-actions { justify-content: flex-start; }
+  #frame-feedback { margin-top: 10px; }
+  .frame-image { display: block; width: 100%; max-height: 420px; object-fit: contain;
+    background: #14241d; border-radius: 7px; }
+  #frame-result { margin-top: 16px; }
+  .frame-details { display: grid; grid-template-columns: max-content minmax(0, 1fr);
+    gap: 5px 14px; margin: 12px 0; font-size: .92rem; }
+  .frame-details dt { color: #486256; }
+  .frame-details dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .caption-result { border-top: 1px solid #dce5de; padding-top: 12px; }
+  .caption-result p { margin: 0 0 8px; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .caption-result small { color: #486256; }
   @media(max-width: 450px) { main { padding: 24px 14px; } .actions button { width: 100%; } .actions { gap: 9px; } }
 </style>
 </head>
 <body>
 <main>
-<h1>GsyTrace 小屏回放</h1>
-<form id="playback-form">
+<h1>GsyTrace 回放与图注</h1>
+<form id="playback-form" class="panel" aria-labelledby="playback-title">
   <fieldset id="controls" disabled>
-    <label for="session">录制会话</label>
+    <label for="session">录制会话（用于回放和图注）</label>
     <select id="session" name="session_id" aria-describedby="session-info"></select>
     <p class="session-info" id="session-info"></p>
     <section class="range-group" aria-label="播放范围">
+      <h2 id="playback-title">小屏回放</h2>
       <div class="range-label">
         <label for="start">开始时间</label>
         <output id="start-time" for="start"></output>
@@ -65,6 +80,34 @@ PLAYBACK_PAGE = r"""<!doctype html>
   </div>
   <p id="active"></p>
 </form>
+<section class="panel" aria-labelledby="frame-title">
+  <h2 id="frame-title">单帧推理</h2>
+  <fieldset id="frame-controls" disabled>
+    <div class="range-label">
+      <label for="frame-seek">选择一帧的时间</label>
+      <output id="frame-time" for="frame-seek"></output>
+    </div>
+    <input id="frame-seek" type="range" step="1" aria-describedby="session-info">
+    <div class="actions frame-actions">
+      <button id="frame-preview" type="button">预览这一帧</button>
+      <button id="frame-infer" type="button" disabled>运行单帧推理</button>
+    </div>
+  </fieldset>
+  <p id="frame-feedback" role="status" aria-live="polite"></p>
+  <div id="frame-result" hidden>
+    <img class="frame-image" id="frame-image" alt="所选时间对应的原始视频帧">
+    <dl class="frame-details">
+      <dt>所选时间</dt><dd id="frame-requested"></dd>
+      <dt>实际帧时间</dt><dd id="frame-source"></dd>
+      <dt>原始分片</dt><dd id="frame-segment"></dd>
+    </dl>
+    <div id="frame-caption-result" class="caption-result" hidden>
+      <strong>模型图注</strong>
+      <p id="frame-caption"></p>
+      <small id="frame-elapsed"></small>
+    </div>
+  </div>
+</section>
 </main>
 <script>
 "use strict";
@@ -82,6 +125,22 @@ const submit = document.getElementById("submit");
 const feedback = document.getElementById("feedback");
 const active = document.getElementById("active");
 const recordings = new Map();
+const frameControls = document.getElementById("frame-controls");
+const frameSeek = document.getElementById("frame-seek");
+const frameTime = document.getElementById("frame-time");
+const previewButton = document.getElementById("frame-preview");
+const inferButton = document.getElementById("frame-infer");
+const frameFeedback = document.getElementById("frame-feedback");
+const frameResult = document.getElementById("frame-result");
+const frameImage = document.getElementById("frame-image");
+const frameRequested = document.getElementById("frame-requested");
+const frameSource = document.getElementById("frame-source");
+const frameSegment = document.getElementById("frame-segment");
+const frameCaptionResult = document.getElementById("frame-caption-result");
+const frameCaption = document.getElementById("frame-caption");
+const frameElapsed = document.getElementById("frame-elapsed");
+let frameRevision = 0;
+let currentFrame = null;
 
 function clock(ms) {
   const tenths = Math.floor(ms / 100);
@@ -93,6 +152,45 @@ function clock(ms) {
 function message(text, isError = false) {
   feedback.toggleAttribute("data-error", isError);
   feedback.textContent = text;
+}
+
+function frameClock(us, precision = 6) {
+  const seconds = Math.floor(us / 1000000);
+  const minutes = String(Math.floor(seconds / 60)).padStart(2, "0");
+  const fraction = String(us % 1000000).padStart(6, "0").slice(0, precision);
+  return minutes + ":" + String(seconds % 60).padStart(2, "0") + "." + fraction;
+}
+
+function frameMessage(text, isError = false) {
+  frameFeedback.toggleAttribute("data-error", isError);
+  frameFeedback.textContent = text;
+}
+
+function resetFrame() {
+  frameRevision += 1;
+  currentFrame = null;
+  frameResult.hidden = true;
+  frameCaptionResult.hidden = true;
+  frameImage.removeAttribute("src");
+  previewButton.disabled = false;
+  inferButton.disabled = true;
+  frameMessage("");
+}
+
+function updateFrameTime() {
+  const label = frameClock(Number(frameSeek.value) * 1000, 3);
+  frameTime.textContent = label;
+  frameSeek.setAttribute("aria-valuetext", label);
+}
+
+function useFrameRecording() {
+  const { frameFirst, frameLast } = recordings.get(session.value);
+  resetFrame();
+  frameSeek.min = frameFirst;
+  frameSeek.max = frameLast;
+  frameSeek.value = Math.max(frameFirst, Math.min(frameLast, Number(start.value)));
+  updateFrameTime();
+  frameControls.disabled = false;
 }
 
 function showActive(selection) {
@@ -140,8 +238,81 @@ async function api(path, config) {
   return body;
 }
 
+function post(path, body) {
+  return api(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+}
+
+frameSeek.addEventListener("input", () => {
+  resetFrame();
+  updateFrameTime();
+});
+
+previewButton.addEventListener("click", async () => {
+  if (previewButton.disabled || !recordings.has(session.value)) return;
+  resetFrame();
+  const revision = frameRevision;
+  const request = { session_id: session.value, time_ms: Number(frameSeek.value) };
+  previewButton.disabled = true;
+  frameMessage("正在从原片提取这一帧…");
+  try {
+    const { frame_id, image_base64, frame } = await post("/api/frame/preview", request);
+    if (revision !== frameRevision) return;
+    if (!frame_id || typeof image_base64 !== "string" || !frame
+        || frame.session_id !== request.session_id || frame.requested_ms !== request.time_ms) {
+      throw new Error("Hub 返回的帧与选择不一致，请重新预览。");
+    }
+    currentFrame = { id: frame_id, source: frame };
+    frameImage.src = "data:image/png;base64," + image_base64;
+    frameRequested.textContent = frameClock(frame.requested_ms * 1000, 3);
+    frameSource.textContent = frameClock(frame.source_us);
+    frameSegment.textContent = frame.segment_file + " · 片内 " + frameClock(frame.segment_us);
+    frameResult.hidden = false;
+    inferButton.disabled = false;
+    frameMessage("原帧已显示，可以生成图注。");
+  } catch (error) {
+    if (revision === frameRevision) frameMessage(error.message, true);
+  } finally {
+    if (revision === frameRevision) previewButton.disabled = false;
+  }
+});
+
+inferButton.addEventListener("click", async () => {
+  if (inferButton.disabled || !currentFrame) return;
+  const revision = frameRevision;
+  const captured = currentFrame;
+  previewButton.disabled = true;
+  inferButton.disabled = true;
+  frameCaptionResult.hidden = true;
+  frameMessage("正在对这一帧运行模型…");
+  try {
+    const { frame, caption, elapsed_ms } = await post("/api/frame/infer", { frame_id: captured.id });
+    if (revision !== frameRevision) return;
+    const sourceFields = ["session_id", "requested_ms", "source_us", "segment_file", "segment_us", "frame_sha256"];
+    if (!frame || !sourceFields.every(field => frame[field] === captured.source[field])
+        || typeof caption !== "string" || !caption.trim()) {
+      throw new Error("Hub 返回的图注与预览帧不一致，请重新生成。");
+    }
+    frameCaption.textContent = caption;
+    frameElapsed.textContent = Number.isFinite(elapsed_ms) ? "推理耗时 " + (elapsed_ms / 1000).toFixed(2) + " 秒" : "";
+    frameCaptionResult.hidden = false;
+    frameMessage("图注已生成。");
+  } catch (error) {
+    if (revision === frameRevision) frameMessage(error.message, true);
+  } finally {
+    if (revision === frameRevision) {
+      previewButton.disabled = false;
+      inferButton.disabled = false;
+    }
+  }
+});
+
 session.addEventListener("change", () => {
   loadSelection(null);
+  useFrameRecording();
   message("");
 });
 start.addEventListener("input", () => {
@@ -164,11 +335,7 @@ form.addEventListener("submit", async event => {
   submit.disabled = true;
   message("正在发送…");
   try {
-    const { selected } = await api("/api/selection", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(request)
-    });
+    const { selected } = await post("/api/selection", request);
     showActive(selected);
     message("已选中片段。请在小屏点 Play。");
   } catch (error) {
@@ -183,16 +350,20 @@ async function init() {
   try {
     const { sessions, selected } = await api("/api/sessions");
     showActive(selected);
-    for (const entry of sessions) {
+    for (const [index, entry] of sessions.entries()) {
       if (!Number.isSafeInteger(entry.duration_ms) || entry.duration_ms < 1000) continue;
       const total = entry.duration_ms;
-      const first = Math.max(0, Math.ceil((entry.start_ms ?? 0) / 100) * 100);
-      const last = Math.floor(Math.min(total, entry.end_ms ?? total) / 100) * 100;
+      const frameFirst = Math.max(0, Math.ceil(entry.start_ms ?? 0));
+      const exclusiveEnd = Math.min(total, entry.end_ms ?? total);
+      const frameLast = Math.ceil(exclusiveEnd) - 1;
+      const first = Math.ceil(frameFirst / 100) * 100;
+      const last = Math.floor(exclusiveEnd / 100) * 100;
       if (last - first < 1000) continue;
-      recordings.set(entry.session_id, { total, first, last });
+      recordings.set(entry.session_id, { total, first, last, frameFirst, frameLast });
       const option = document.createElement("option");
       option.value = entry.session_id;
-      option.textContent = entry.session_id + " · " + clock(total);
+      option.textContent = "录像 " + (sessions.length - index) + " · 时长 " + clock(total)
+        + " · " + entry.session_id.slice(0, 8);
       session.appendChild(option);
     }
     if (recordings.size === 0) {
@@ -202,6 +373,7 @@ async function init() {
     const saved = selected && recordings.has(selected.session_id) ? selected : null;
     session.value = saved ? saved.session_id : recordings.keys().next().value;
     loadSelection(saved);
+    useFrameRecording();
     controls.disabled = false;
     submit.disabled = false;
     message("");

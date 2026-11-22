@@ -64,8 +64,8 @@ for role in rv1106 rk3576; do
         cp m5/*.json "$dir/m5/"
         python3 -m zipfile -e "$wheel" "$dir/vendor"
         PYTHONPYCACHEPREFIX="$work/pycache" python3 -m compileall -q "$dir"
-        install -m755 m7/hub-start "$dir/"
-        cp m7/gsytrace@.service m7/hub-check.py "$dir/"
+        install -m755 m7/hub-start m7/install-caption-runtime "$dir/"
+        cp m7/gsytrace@.service m7/gsytrace-playback-caption.conf m7/hub-check.py "$dir/"
     fi
     (cd "$dir"; find . -type f ! -name FILES.sha256 -print0 | sort -z | xargs -0 sha256sum >FILES.sha256)
     tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' -C "$work/$role" -cf - "$version" | gzip -n >"$out/gsytrace-$role-$version.tar.gz"

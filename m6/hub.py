@@ -1,4 +1,4 @@
-"""Select and serve an M2 excerpt using the M3 original transfer service."""
+"""Serve M2 excerpts and original frames using the M3 original transfer service."""
 import argparse
 import bisect
 import hashlib
@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import UUID
 
+from frame_preview import FramePreview, FrameRequestError
 from playback_page import PLAYBACK_PAGE
 
 WIDTH, HEIGHT, FPS, RATE = 160, 90, 10, 16000
@@ -27,6 +28,12 @@ PIXELS = WIDTH * HEIGHT * 2
 SAMPLES = RATE // FPS
 DEVICE = "rv1106-01"
 STEP_MS = STEP // 1000
+
+
+def parse_session_id(sid):
+    if not isinstance(sid, str) or str(UUID(sid)) != sid:
+        raise ValueError("请选择有效的录像。")
+    return sid
 
 
 @dataclass(frozen=True)
@@ -39,8 +46,7 @@ class Selection:
     def parse(cls, value):
         try:
             sid, begin, end = (value[name] for name in ("session_id", "start_ms", "end_ms"))
-            if not isinstance(sid, str) or str(UUID(sid)) != sid:
-                raise ValueError
+            parse_session_id(sid)
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError("请选择有效的录像。") from error
         if (type(begin) is not int or type(end) is not int or begin < 0
@@ -211,6 +217,7 @@ class Playback:
         self.state = cfg.audit.with_name("playback-selection.json")
         self.choice_lock = threading.Lock()
         self.clip_lock = threading.Lock()
+        self.frames = FramePreview(cfg, DEVICE, original, parse_session_id)
         self.cached = None
         self.choice = Selection(cfg.sid, cfg.start_ms, cfg.start_ms + cfg.seconds * 1000)
         try:
@@ -264,7 +271,8 @@ class ClipHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy",
                          "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                         "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+                         "connect-src 'self'; img-src data:; frame-ancestors 'none'; "
+                         "base-uri 'none'; form-action 'none'")
         self.end_headers()
         try:
             self.wfile.write(payload)
@@ -313,33 +321,52 @@ class ClipHandler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
-        if self.path != "/api/selection":
+        if self.path not in ("/api/selection", "/api/frame/preview", "/api/frame/infer"):
             self.send_error(404)
             return
         host = self.web_host()
         if not host or self.headers.get_all("Origin", []) != [f"http://{host}"]:
-            self.respond_json(403, {"error": "请在 Hub 页面内发送片段。"})
+            self.respond_json(403, {"error": "请在 Hub 页面内操作。"})
             return
         if self.headers.get_content_type() != "application/json":
-            self.respond_json(415, {"error": "请选择录像并重新发送。"})
+            self.respond_json(415, {"error": "请求须使用 JSON 格式。"})
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 2048:
-                raise ValueError("片段参数无效。")
-            choice = Selection.parse(json.loads(self.rfile.read(length)))
-            self.server.playback.select(choice)
-        except (json.JSONDecodeError, UnicodeError):
-            self.respond_json(400, {"error": "片段参数无效。"})
+                raise ValueError
+            request = json.loads(self.rfile.read(length))
+            if not isinstance(request, dict):
+                raise ValueError
+        except ValueError:
+            self.respond_json(400, {"error": "请求参数无效。"})
             return
-        except ValueError as error:
-            self.respond_json(400, {"error": str(error)})
+        playback = self.server.playback
+        if self.path == "/api/selection":
+            try:
+                choice = Selection.parse(request)
+                playback.select(choice)
+            except ValueError as error:
+                self.respond_json(400, {"error": str(error)})
+                return
+            except (OSError, sqlite3.Error) as error:
+                print("SELECTION_ERROR", error, flush=True)
+                self.respond_json(503, {"error": "片段未保存，请稍后重试。"})
+                return
+            self.respond_json(200, {"selected": asdict(choice)})
             return
-        except (OSError, sqlite3.Error) as error:
-            print("SELECTION_ERROR", error, flush=True)
-            self.respond_json(503, {"error": "片段未保存，请稍后重试。"})
+        preview = self.path == "/api/frame/preview"
+        try:
+            result = playback.frames.preview(request) if preview else playback.frames.infer(request)
+        except FrameRequestError as error:
+            self.respond_json(error.status, {"error": str(error)})
             return
-        self.respond_json(200, {"selected": asdict(choice)})
+        except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+            print("FRAME_ERROR", self.path, str(error), flush=True)
+            message = "读取原片画面失败，请稍后重试。" if preview else "RK3576 推理失败，请稍后重试。"
+            self.respond_json(503, {"error": message})
+            return
+        self.respond_json(200, result)
 
 
 if __name__ == "__main__":
@@ -354,7 +381,8 @@ if __name__ == "__main__":
     cfg = p.parse_args()
     if not 1 <= cfg.seconds <= 30 or cfg.start_ms < 0:
         p.error("expected 1..30 seconds and nonnegative start-ms")
-    sys.path[:0] = [str(cfg.m3.resolve()), str(cfg.m4.resolve())]
+    m5 = Path(__file__).resolve().parents[1] / "m5"
+    sys.path[:0] = [str(cfg.m3.resolve()), str(cfg.m4.resolve()), str(m5)]
     with ThreadingHTTPServer((cfg.host, cfg.port), ClipHandler) as server:
         server.playback = Playback(cfg)
         print("LISTEN", server.server_address, cfg.sid, flush=True)

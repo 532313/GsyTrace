@@ -19,9 +19,18 @@ point() {
     mv -fT "$base/.next.$$" "$base/current"
 }
 units="gsytrace@sync.service gsytrace@playback.service"
+caption_dropin=/etc/systemd/system/gsytrace@playback.service.d/40-caption.conf
+configure_caption() {
+    if [ -f "$1/gsytrace-playback-caption.conf" ]; then
+        install -D -m 644 "$1/gsytrace-playback-caption.conf" "$caption_dropin"
+    else
+        rm -f "$caption_dropin"
+    fi
+}
 up() {
     if [ "$role" = rv1106 ]; then "$1/rv-app" start; return; fi
     install -m 644 "$1/gsytrace@.service" /etc/systemd/system/gsytrace@.service &&
+        configure_caption "$1" &&
         systemctl daemon-reload && systemctl start $units &&
         systemctl is-active --quiet gsytrace@sync.service &&
         systemctl is-active --quiet gsytrace@playback.service &&

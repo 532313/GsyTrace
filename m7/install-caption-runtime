@@ -1,0 +1,112 @@
+#!/usr/bin/python3 -B
+"""Root-only installer and per-boot attestation for the pinned M5 runtime."""
+import argparse
+import fcntl
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+M5 = HERE / "m5"
+if not M5.is_dir():
+    M5 = HERE.parent / "m5"
+sys.path.insert(0, str(M5))
+
+from caption import LOCK, attest_runtime, model_paths, require_root_owned, sha256
+
+BASE = Path("/opt/gsytrace")
+STORE = BASE / "caption-runtimes"
+ALIAS = BASE / "caption-runtime"
+
+
+def attest(directory, identity):
+    require_root_owned(directory)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory,
+                                     prefix=".runtime.", delete=False) as stream:
+        staged = Path(stream.name)
+        try:
+            json.dump(identity, stream, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o644)
+            os.fsync(stream.fileno())
+            staged.replace(directory / "runtime.json")
+        finally:
+            staged.unlink(missing_ok=True)
+
+
+def install(lock, directory, identity):
+    STORE.mkdir(mode=0o750, exist_ok=True)
+    require_root_owned(STORE)
+    shutil.chown(STORE, group="video")
+    STORE.chmod(0o750)
+    if directory.exists():
+        require_root_owned(directory)
+        model_paths(lock, directory)
+        attest(directory, identity)
+    else:
+        with tempfile.TemporaryDirectory(dir=STORE, prefix=".stage.") as work:
+            staged = Path(work) / directory.name
+            staged.mkdir(mode=0o755)
+            staged.chmod(0o755)
+            for name, (filename, _) in lock["files"].items():
+                source = Path(filename).resolve(strict=True)
+                asset = staged / Path(filename).name
+                shutil.copyfile(source, asset)
+                asset.chmod(0o755 if name == "worker" else 0o644)
+            model_paths(lock, staged)
+            attest(staged, identity)
+            staged.rename(directory)
+    with tempfile.TemporaryDirectory(dir=BASE, prefix=".caption-link.") as work:
+        staged_link = Path(work) / ALIAS.name
+        staged_link.symlink_to(directory.relative_to(BASE), target_is_directory=True)
+        staged_link.replace(ALIAS)
+
+
+def refresh(lock, directory):
+    if not ALIAS.is_symlink():
+        print("CAPTION_RUNTIME not installed", flush=True)
+        return
+    require_root_owned(STORE)
+    require_root_owned(directory)
+    if ALIAS.resolve(strict=True) != directory:
+        raise ValueError("installed runtime differs from this release")
+    (directory / "runtime.json").unlink(missing_ok=True)
+    attest(directory, attest_runtime(lock))
+    print("CAPTION_RUNTIME verified", directory, flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("install", "refresh"))
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        parser.error("run as root")
+    os.umask(0o022)
+    if args.action == "refresh" and not ALIAS.is_symlink():
+        print("CAPTION_RUNTIME not installed", flush=True)
+        return
+    require_root_owned(BASE)
+    lock = json.loads(LOCK.read_text())
+    directory = STORE / sha256(LOCK)
+    try:
+        fd = os.open(BASE / "caption-runtime.lock",
+                     os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "a") as guard:
+            os.fchmod(guard.fileno(), 0o600)
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            if args.action == "refresh":
+                refresh(lock, directory)
+            else:
+                identity = attest_runtime(lock)
+                install(lock, directory, identity)
+                print("CAPTION_RUNTIME installed", directory, flush=True)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"CAPTION_RUNTIME {error}\n")
+
+
+if __name__ == "__main__":
+    main()

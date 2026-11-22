@@ -22,19 +22,58 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def checked_runtime():
-    lock = json.loads(LOCK.read_text())
+def runtime_identity(lock):
     compatible = Path("/proc/device-tree/compatible").read_bytes().split(b"\0")
+    if b"rockchip,rk3576" not in compatible:
+        raise ValueError(f"unexpected platform: {compatible!r}")
+    return {"boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            "driver": lock["driver"], "lock_sha256": sha256(LOCK)}
+
+
+def attest_runtime(lock):
+    identity = runtime_identity(lock)
     driver = Path("/sys/kernel/debug/rknpu/version").read_text().strip()
-    if b"rockchip,rk3576" not in compatible or driver != lock["driver"]:
-        raise ValueError(f"unexpected platform or driver: {compatible!r}, {driver}")
+    if driver != lock["driver"]:
+        raise ValueError(f"unexpected NPU driver: {driver}")
+    return identity
+
+
+def require_root_owned(path):
+    info = path.lstat()
+    if path.is_symlink() or info.st_uid != 0 or info.st_mode & 0o022:
+        raise ValueError(f"expected root-owned, read-only-to-users path: {path}")
+
+
+def model_paths(lock, asset_dir=None):
     paths = {}
     for name, (filename, expected) in lock["files"].items():
-        path = Path(filename).resolve(strict=True)
+        if asset_dir is None:
+            path = Path(filename).resolve(strict=True)
+        else:
+            path = asset_dir / Path(filename).name
+            require_root_owned(path)
+        if not path.is_file():
+            raise ValueError(f"expected runtime file: {path}")
         if sha256(path) != expected:
             raise ValueError(f"SHA-256 mismatch: {path}")
         paths[name] = path
         print("OK", name, expected, flush=True)
+    return paths
+
+
+def checked_runtime(asset_dir=None):
+    lock = json.loads(LOCK.read_text())
+    if asset_dir is None:
+        identity = attest_runtime(lock)
+    else:
+        asset_dir = Path(asset_dir).resolve(strict=True)
+        require_root_owned(asset_dir)
+        attestation = asset_dir / "runtime.json"
+        require_root_owned(attestation)
+        identity = runtime_identity(lock)
+        if json.loads(attestation.read_text()) != identity:
+            raise ValueError("NPU runtime attestation differs from this boot or release")
+    paths = model_paths(lock, asset_dir)
     env = dict(os.environ, LD_LIBRARY_PATH=str(paths["rknn"].parent))
     env.pop("LD_PRELOAD", None)
     deps = subprocess.check_output(["ldd", paths["worker"]], env=env, text=True)
@@ -42,7 +81,7 @@ def checked_runtime():
         match = re.search(r"^\s*" + re.escape(paths[key].name) + r" => (\S+)", deps, re.M)
         if not match or Path(match[1]).resolve() != paths[key]:
             raise ValueError(f"worker loads unexpected {key} library")
-    print(driver, flush=True)
+    print(identity["driver"], flush=True)
     return paths, env
 
 
@@ -84,14 +123,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "control", "trials"])
     parser.add_argument("--out", type=Path, default=Path("out"))
+    parser.add_argument("--asset-dir", type=Path)
     args = parser.parse_args()
-    paths, env = checked_runtime()
+    paths, env = checked_runtime(args.asset_dir)
     if args.action == "check":
         return
     control = args.out / "control"
     if args.action == "control":
         control.mkdir(parents=True, exist_ok=False)
-        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
                         "color=white:s=448x448", "-vf",
                         "drawbox=x=112:y=112:w=224:h=224:color=red:t=fill",
                         "-frames:v", "1", "-threads", "1", control / "frame.png"], check=True)
