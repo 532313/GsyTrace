@@ -1,34 +1,34 @@
 #!/usr/bin/python3 -B
-"""Root-only installer and per-boot attestation for the pinned M5 runtime."""
+"""Provision GsyTrace's RK3576 inference from a verified vendor asset bundle."""
 import argparse
 import fcntl
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-M5 = HERE / "m5"
-if not M5.is_dir():
-    M5 = HERE.parent / "m5"
+M5 = HERE / "m5" if (HERE / "m5").is_dir() else HERE.parent / "m5"
 sys.path.insert(0, str(M5))
 
-from caption import LOCK, attest_runtime, model_paths, require_root_owned, sha256
+from caption import (DEFAULT_ASSETS, LOCK, NATIVE_SOURCE, attest_runtime,
+                     require_root_owned, runtime_key, sha256)
 
-BASE = Path("/opt/gsytrace")
-STORE = BASE / "caption-runtimes"
-ALIAS = BASE / "caption-runtime"
+BASE = DEFAULT_ASSETS.parent
+STORE = BASE / "vlm-runtimes"
+ALIAS = DEFAULT_ASSETS
+CLEAN_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
 
 
-def attest(directory, identity):
-    require_root_owned(directory)
+def attest(directory, identity, worker_sha):
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory,
                                      prefix=".runtime.", delete=False) as stream:
         staged = Path(stream.name)
         try:
-            json.dump(identity, stream, sort_keys=True)
+            json.dump({**identity, "worker_sha256": worker_sha}, stream, sort_keys=True)
             stream.write("\n")
             stream.flush()
             os.fchmod(stream.fileno(), 0o644)
@@ -38,74 +38,93 @@ def attest(directory, identity):
             staged.unlink(missing_ok=True)
 
 
-def install(lock, directory, identity):
+def copy_locked(source, dest, name, expected):
+    origin = source / name
+    if not origin.is_file() or origin.is_symlink():
+        raise ValueError(f"missing official asset: {origin}")
+    temp = dest / name
+    shutil.copyfile(origin, temp)
+    if sha256(temp) != expected:
+        raise ValueError(f"SHA-256 mismatch: {origin}")
+
+
+def compile_worker(directory):
+    flags = subprocess.check_output(["pkg-config", "--cflags", "opencv4", "Qt5Core"],
+                                    env=CLEAN_ENV, text=True).split()
+    subprocess.run(["g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC",
+                    *flags, "-I", directory, "-L", directory, NATIVE_SOURCE,
+                    "-o", directory / "gsytrace-vlm", "-lrknnrt", "-lrkllmrt",
+                    "-lopencv_imgcodecs", "-lopencv_imgproc", "-lopencv_core", "-lQt5Core"],
+                   env=CLEAN_ENV, check=True)
+
+
+def install(lock, source, directory, identity):
     STORE.mkdir(mode=0o750, exist_ok=True)
     require_root_owned(STORE)
     shutil.chown(STORE, group="video")
     STORE.chmod(0o750)
-    if directory.exists():
-        require_root_owned(directory)
-        model_paths(lock, directory)
-        attest(directory, identity)
-    else:
-        with tempfile.TemporaryDirectory(dir=STORE, prefix=".stage.") as work:
-            staged = Path(work) / directory.name
+    with tempfile.TemporaryDirectory(dir=STORE, prefix=".stage.") as work:
+        stage = Path(work)
+        if not directory.exists():
+            staged = stage / "runtime"
             staged.mkdir(mode=0o755)
-            staged.chmod(0o755)
-            for name, (filename, _) in lock["files"].items():
-                source = Path(filename).resolve(strict=True)
-                asset = staged / Path(filename).name
-                shutil.copyfile(source, asset)
-                asset.chmod(0o755 if name == "worker" else 0o644)
-            model_paths(lock, staged)
-            attest(staged, identity)
+            for name, expected in lock["files"].values():
+                copy_locked(source, staged, name, expected)
+            for name, expected in lock["headers"].items():
+                copy_locked(source, staged, name, expected)
+            compile_worker(staged)
+            attest(staged, identity, sha256(staged / "gsytrace-vlm"))
             staged.rename(directory)
-    with tempfile.TemporaryDirectory(dir=BASE, prefix=".caption-link.") as work:
-        staged_link = Path(work) / ALIAS.name
-        staged_link.symlink_to(directory.relative_to(BASE), target_is_directory=True)
-        staged_link.replace(ALIAS)
+        attest_installed(directory, identity)
+        pointer = stage / "active"
+        pointer.symlink_to(directory.relative_to(BASE))
+        pointer.replace(ALIAS)
 
 
-def refresh(lock, directory):
-    if not ALIAS.is_symlink():
-        print("CAPTION_RUNTIME not installed", flush=True)
-        return
-    require_root_owned(STORE)
+def attest_installed(directory, identity):
     require_root_owned(directory)
-    if ALIAS.resolve(strict=True) != directory:
-        raise ValueError("installed runtime differs from this release")
-    (directory / "runtime.json").unlink(missing_ok=True)
-    attest(directory, attest_runtime(lock))
-    print("CAPTION_RUNTIME verified", directory, flush=True)
+    worker = directory / "gsytrace-vlm"
+    proof = directory / "runtime.json"
+    require_root_owned(worker)
+    require_root_owned(proof)
+    recorded = json.loads(proof.read_text())
+    digest = sha256(worker)
+    if recorded.get("worker_sha256") != digest or recorded.get("runtime_key") != runtime_key():
+        raise ValueError("installed native engine differs from this release")
+    attest(directory, identity, digest)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("install", "refresh"))
+    parser.add_argument("--bundle", type=Path)
     args = parser.parse_args()
     if os.geteuid() != 0:
         parser.error("run as root")
-    os.umask(0o022)
+    if args.action == "install" and args.bundle is None:
+        parser.error("install requires --bundle with the locked vendor files")
     if args.action == "refresh" and not ALIAS.is_symlink():
-        print("CAPTION_RUNTIME not installed", flush=True)
+        print("VLM_RUNTIME not installed", flush=True)
         return
+    os.umask(0o022)
     require_root_owned(BASE)
     lock = json.loads(LOCK.read_text())
-    directory = STORE / sha256(LOCK)
+    directory = STORE / runtime_key()
     try:
-        fd = os.open(BASE / "caption-runtime.lock",
-                     os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fd = os.open(BASE / "vlm-runtime.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "a") as guard:
-            os.fchmod(guard.fileno(), 0o600)
             fcntl.flock(guard, fcntl.LOCK_EX)
-            if args.action == "refresh":
-                refresh(lock, directory)
+            identity = attest_runtime(lock)
+            if args.action == "install":
+                install(lock, args.bundle.resolve(strict=True), directory, identity)
+                print("VLM_RUNTIME installed", directory, flush=True)
             else:
-                identity = attest_runtime(lock)
-                install(lock, directory, identity)
-                print("CAPTION_RUNTIME installed", directory, flush=True)
-    except (OSError, ValueError) as error:
-        parser.exit(1, f"CAPTION_RUNTIME {error}\n")
+                if ALIAS.resolve(strict=True) != directory:
+                    raise ValueError("installed VLM runtime differs from this release")
+                attest_installed(directory, identity)
+                print("VLM_RUNTIME verified", directory, flush=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"VLM_RUNTIME {error}\n")
 
 
 if __name__ == "__main__":

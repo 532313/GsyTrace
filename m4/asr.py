@@ -3,11 +3,12 @@
 import argparse
 import hashlib
 import json
+import os
 import wave
 from pathlib import Path
 
 
-DEFAULT_CONFIG = "/root/echotrace/models/config.json"
+DEFAULT_CONFIG = Path(os.environ.get("GSYTRACE_ASR_RUNTIME", "/opt/gsytrace/asr-runtime")) / "config.json"
 SAMPLE_RATE = 16000
 WINDOW = 512
 

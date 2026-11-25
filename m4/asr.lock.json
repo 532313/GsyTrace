@@ -1,0 +1,25 @@
+{
+  "asr": {
+    "revision": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09",
+    "source": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2",
+    "model": "model.int8.onnx",
+    "tokens": "tokens.txt",
+    "sha256": {
+      "model": "12ca1a2ae7ecf3e0019ef2822307ee0b5cadc9196569e379b4c4026f8205276d",
+      "tokens": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"
+    }
+  },
+  "vad": {
+    "revision": "sherpa-onnx-silero-vad",
+    "source": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+    "model": "silero_vad.onnx",
+    "sha256": {
+      "model": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
+    }
+  },
+  "wheels": {
+    "numpy-1.26.4-cp311-cp311-manylinux_2_17_aarch64.manylinux2014_aarch64.whl": "7ab55401287bfec946ced39700c053796e7cc0e3acbef09993a9ad2adba6ca6e",
+    "sherpa_onnx-1.12.26-cp311-cp311-manylinux2014_aarch64.manylinux_2_17_aarch64.whl": "e215de31a02d60d4ed892b84fe0f2887d09ef9827bcdde0f65122eb4b1b268e2",
+    "sherpa_onnx_core-1.12.26-py3-none-manylinux2014_aarch64.whl": "69f5f299359c6db8b53bc61c5eefbdf457164ce6aa434ba522f7c31a0ebf67bf"
+  }
+}

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(GsyTracePlayback LANGUAGES C CXX ASM)
-set(GSY_PROJECT "/home/guan/GsyTrace" CACHE PATH "Existing GsyTrace source")
+set(GSY_PROJECT "${CMAKE_CURRENT_SOURCE_DIR}/.." CACHE PATH "Existing GsyTrace source")
 set(GSY_SDK_ROOT "/home/guan/luckfox-pico" CACHE PATH "Existing RV1106 SDK")
 set(STAGING "${GSY_SDK_ROOT}/sysdrv/source/buildroot/buildroot-2023.02.6/output/staging")
 set(GSY_BUILD_M2_UI ON)

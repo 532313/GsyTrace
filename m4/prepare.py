@@ -183,8 +183,9 @@ def main():
         cmd.add_argument("--cache", type=Path, required=True)
         cmd.add_argument("--device", default="rv1106-01")
         cmd.add_argument("--sid", required=True)
-    pull.add_argument("--receiver", default="/root/gsytrace-m34/original_receiver.py")
-    pull.add_argument("--m3-python", default="/root/gsytrace-m3/.venv/bin/python")
+    pull.add_argument("--receiver", type=Path,
+                      default=Path(__file__).resolve().parents[1] / "m3" / "original_receiver.py")
+    pull.add_argument("--m3-python", default=sys.executable)
     add.add_argument("--db", type=Path, required=True)
     add.add_argument("--label", required=True)
     add.add_argument("--mode", choices=("normal", "spoken_only"), required=True)

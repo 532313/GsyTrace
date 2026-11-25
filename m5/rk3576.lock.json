@@ -1,15 +1,20 @@
 {
   "platform": "rk3576",
   "driver": "RKNPU driver: v0.9.8",
-  "revision": "Qwen-2fc06364715b967f1860aea9cf38778875588b17-RKLLM-f739053-RK3576-W4A16-RKNN2.3.2-FP16",
+  "revision": "Rockchip model zoo 1.3.0 Qwen3.5-0.8B RK3576 W4A16_G128 with RKLLM 1.3.1",
+  "model_source": "https://console.box.lenovo.com/l/l0tXb8",
+  "model_directory": "rkllm_model_zoo/1.3.0/RK3576/Qwen3.5-0.8B",
   "rkllm_sdk_tag": "release-v1.3.1",
   "rkllm_sdk_commit": "f7390530443bf84f0394255a449d7cbe81e69d1c",
   "rknn_runtime": "2.3.2 (429f97ae6b)",
   "files": {
-    "vision": ["/root/echotrace/models/assets/qwen/qwen3.5-0.8b-448-rk3576.rknn", "054f2453e17fef847560e299f31a457fa4f441628629c0fd744312edf9babc42"],
-    "language": ["/root/echotrace/models/assets/qwen/qwen3.5-0.8b-w4a16-rk3576.rkllm", "2eeda516ddf91bd68aaa153eaf870cd60a2b354fa99b8dfd6da203044f44bcf5"],
-    "worker": ["/root/echotrace/build/rk3576/echotrace-vlm", "12c3e90f4096b810dddd96d8693223b5db0911c5d059de6029cfcc5ec408e147"],
-    "rknn": ["/root/echotrace/build/rkllm/lib/librknnrt.so", "d31fc19c85b85f6091b2bd0f6af9d962d5264a4e410bfb536402ec92bac738e8"],
-    "rkllm": ["/root/echotrace/build/rkllm/lib/librkllmrt.so", "f25e9b099db08aaacd0a3ac62b4697d3951d6ae61ae41ea09f6702cfa89eb32c"]
+    "vision": ["Qwen3.5-0.8B_vision_rk3576.rknn", "801caa9e7142182efca11635f3a38b40df133750fef5c0e666ecefc92c9e0840"],
+    "language": ["Qwen3.5-0.8B_w4a16_g128_rk3576.rkllm", "e3ec6b45e9e888063a6ee56d79ba4474c4416ec8db17f0ca7026a624e1c940d6"],
+    "rknn": ["librknnrt.so", "d31fc19c85b85f6091b2bd0f6af9d962d5264a4e410bfb536402ec92bac738e8"],
+    "rkllm": ["librkllmrt.so", "f25e9b099db08aaacd0a3ac62b4697d3951d6ae61ae41ea09f6702cfa89eb32c"]
+  },
+  "headers": {
+    "rkllm.h": "4ad19442de58df1b7d1ed0884ed75b8d4b5107cc4e75b7e44900b1f95a32c57c",
+    "rknn_api.h": "c48e11a6f41b451a5fd1e4ad774ea60252d3d94f78bee9b21ea3d21b21deba9a"
   }
 }

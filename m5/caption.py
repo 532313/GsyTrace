@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 
 LOCK = Path(__file__).with_name("rk3576.lock.json")
+NATIVE_SOURCE = LOCK.parent / "native" / "gsy_vlm.cpp"
+DEFAULT_ASSETS = Path("/opt/gsytrace/vlm-runtime")
 CONTROL_PROMPT = ("What is the color and shape of the object in the center, and what color "
                   "is the background? Answer briefly in English.")
 FRAME_PROMPT = "用一句中文描述画面前景中最明显的物体及其可见外形。只描述这张静止图像。"
@@ -22,12 +24,16 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def runtime_key():
+    return hashlib.sha256((sha256(LOCK) + sha256(NATIVE_SOURCE)).encode()).hexdigest()
+
+
 def runtime_identity(lock):
     compatible = Path("/proc/device-tree/compatible").read_bytes().split(b"\0")
     if b"rockchip,rk3576" not in compatible:
         raise ValueError(f"unexpected platform: {compatible!r}")
     return {"boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-            "driver": lock["driver"], "lock_sha256": sha256(LOCK)}
+            "driver": lock["driver"], "runtime_key": runtime_key()}
 
 
 def attest_runtime(lock):
@@ -44,38 +50,34 @@ def require_root_owned(path):
         raise ValueError(f"expected root-owned, read-only-to-users path: {path}")
 
 
-def model_paths(lock, asset_dir=None):
+def model_paths(lock, asset_dir):
     paths = {}
-    for name, (filename, expected) in lock["files"].items():
-        if asset_dir is None:
-            path = Path(filename).resolve(strict=True)
-        else:
-            path = asset_dir / Path(filename).name
-            require_root_owned(path)
-        if not path.is_file():
-            raise ValueError(f"expected runtime file: {path}")
-        if sha256(path) != expected:
+    for name, (filename, digest) in lock["files"].items():
+        path = asset_dir / filename
+        require_root_owned(path)
+        if not path.is_file() or sha256(path) != digest:
             raise ValueError(f"SHA-256 mismatch: {path}")
         paths[name] = path
-        print("OK", name, expected, flush=True)
+        print("OK", name, digest, flush=True)
     return paths
 
 
 def checked_runtime(asset_dir=None):
     lock = json.loads(LOCK.read_text())
-    if asset_dir is None:
-        identity = attest_runtime(lock)
-    else:
-        asset_dir = Path(asset_dir).resolve(strict=True)
-        require_root_owned(asset_dir)
-        attestation = asset_dir / "runtime.json"
-        require_root_owned(attestation)
-        identity = runtime_identity(lock)
-        if json.loads(attestation.read_text()) != identity:
-            raise ValueError("NPU runtime attestation differs from this boot or release")
+    asset_dir = (asset_dir or DEFAULT_ASSETS).resolve(strict=True)
+    require_root_owned(asset_dir)
+    proof = asset_dir / "runtime.json"
+    require_root_owned(proof)
+    record = json.loads(proof.read_text())
+    identity = runtime_identity(lock)
+    worker = asset_dir / "gsytrace-vlm"
+    require_root_owned(worker)
+    if record != {**identity, "worker_sha256": sha256(worker)}:
+        raise ValueError("NPU runtime attestation differs from this boot, source, or worker")
     paths = model_paths(lock, asset_dir)
-    env = dict(os.environ, LD_LIBRARY_PATH=str(paths["rknn"].parent))
-    env.pop("LD_PRELOAD", None)
+    paths["worker"] = worker
+    env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
+           "LD_LIBRARY_PATH": str(asset_dir)}
     deps = subprocess.check_output(["ldd", paths["worker"]], env=env, text=True)
     for key in ("rknn", "rkllm"):
         match = re.search(r"^\s*" + re.escape(paths[key].name) + r" => (\S+)", deps, re.M)
@@ -87,11 +89,9 @@ def checked_runtime(asset_dir=None):
 
 def infer(paths, env, folder, prompt, source=None):
     image = folder / "frame.png"
-    request = {"image": str(image.resolve()), "prompt": prompt}
-    command = [paths["worker"], "--platform", "rk3576", "--vision", paths["vision"],
-               "--language", paths["language"], "--max-context", "2048", "--max-tokens", "64"]
+    command = [paths["worker"], paths["vision"], paths["language"], image.resolve()]
     started = time.monotonic()
-    proc = subprocess.run(command, input=json.dumps(request) + "\n", text=True,
+    proc = subprocess.run(command, input=prompt + "\n", text=True,
                           capture_output=True, timeout=240, env=env, errors="replace")
     (folder / "worker.log").write_text(proc.stderr + "\n--- stdout ---\n" + proc.stdout)
     proc.check_returncode()
@@ -137,7 +137,7 @@ def main():
                         "-frames:v", "1", "-threads", "1", control / "frame.png"], check=True)
         result = infer(paths, env, control, CONTROL_PROMPT)
         text = result["text"].lower()
-        result["control_match"] = bool(re.search(r"\bred square\b", text) and
+        result["control_match"] = bool(re.search(r"\bred (?:square|and square-shaped)\b", text) and
                                        re.search(r"\bwhite background\b|\bbackground is white\b", text))
         save_result(control, result)
         if not result["control_match"]:

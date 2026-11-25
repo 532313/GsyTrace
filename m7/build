@@ -13,8 +13,8 @@ version=$(cat m7/VERSION)
 export SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
 export LC_ALL=C TZ=UTC
 sdk=${GSY_SDK_ROOT:-/home/guan/luckfox-pico}
-lv=${GSY_LVGL_ROOT:-/home/guan/lv_port_linux/lvgl}
-asio=${GSY_ASIO_INCLUDE:-/home/guan/EchoTrace/build/deps/asio/asio/include}
+lv=${GSY_LVGL_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/gsytrace/lvgl}
+staging="$sdk/sysdrv/source/buildroot/buildroot-2023.02.6/output/staging"
 tc="$sdk/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf/bin/arm-rockchip830-linux-uclibcgnueabihf"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -25,12 +25,13 @@ trap 'rm -rf "$work"' EXIT
     "$tc-gcc" --version | head -1
     cmake --version | head -1
     sha256sum "$tc-gcc" "$tc-g++" "$tc-strip" "$sdk"/output/out/media_out/lib/{librockit,librockchip_mpp,librkaiq}.so
-    grep 'define ASIO_VERSION ' "$asio/asio/version.hpp"
+    grep '^#define BOOST_VERSION ' "$staging/usr/include/boost/version.hpp"
+    sha256sum "$staging/usr/include/boost/asio.hpp" "$staging/usr/include/websocketpp/client.hpp"
 } | tee "$out/build-inputs.log"
 opts=(-DCMAKE_TOOLCHAIN_FILE="$src/cmake/rv1106-toolchain.cmake" -DCMAKE_C_COMPILER="$tc-gcc" -DCMAKE_CXX_COMPILER="$tc-g++" -DCMAKE_ASM_COMPILER="$tc-gcc" -DCMAKE_BUILD_TYPE=Release -DGSY_SDK_ROOT="$sdk" -DGSY_LVGL_ROOT="$lv")
 maps="-ffile-prefix-map=$src=/src -ffile-prefix-map=$work=/build"
 opts+=("-DCMAKE_C_FLAGS=$maps" "-DCMAKE_CXX_FLAGS=$maps")
-cmake -S . -B "$work/main" "${opts[@]}" -DGSY_BUILD_M2_UI=ON -DGSY_BUILD_M3=ON -DGSY_ASIO_INCLUDE="$asio" -DGSY_RELEASE_ID="$version+$id"
+cmake -S . -B "$work/main" "${opts[@]}" -DGSY_BUILD_M2_UI=ON -DGSY_BUILD_M3=ON -DGSY_RELEASE_ID="$version+$id"
 cmake --build "$work/main" -j"${JOBS:-6}" --target m2-recorder m2-ctl m2-ui m3-sync m3-originals m3-catalog
 cmake -S m6 -B "$work/player" "${opts[@]}" -DGSY_PROJECT="$src"
 cmake --build "$work/player" -j"${JOBS:-6}" --target m6-player
@@ -55,6 +56,7 @@ for role in rv1106 rk3576; do
             "$tc-readelf" -d "$elf" | grep NEEDED >>"$out/elf.log"
         done
         install -m755 m7/rv-app "$dir/"
+        cp m2/ui/font-LICENSE "$dir/"
     else
         for m in m3 m4 m5 m6; do
             mkdir "$dir/$m"
@@ -62,9 +64,13 @@ for role in rv1106 rk3576; do
         done
         cp m3/requirements.txt "$dir/m3/"
         cp m5/*.json "$dir/m5/"
+        mkdir "$dir/m5/native"
+        cp m5/native/gsy_vlm.cpp "$dir/m5/native/"
+        cp m4/asr.lock.json "$dir/m4/"
+        install -m755 m4/run "$dir/m4/"
         python3 -m zipfile -e "$wheel" "$dir/vendor"
         PYTHONPYCACHEPREFIX="$work/pycache" python3 -m compileall -q "$dir"
-        install -m755 m7/hub-start m7/install-caption-runtime "$dir/"
+        install -m755 m7/hub-start m7/install-caption-runtime m7/install-asr-runtime "$dir/"
         cp m7/gsytrace@.service m7/gsytrace-playback-caption.conf m7/hub-check.py "$dir/"
     fi
     (cd "$dir"; find . -type f ! -name FILES.sha256 -print0 | sort -z | xargs -0 sha256sum >FILES.sha256)
