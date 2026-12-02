@@ -77,7 +77,7 @@ class FallSequence:
         self.last_t = None
         self.frames = self.usable = self.non_single = self.standing_frames = 0
         self.confirmed = None
-        self.ever_low = self.lost_track = False
+        self.ever_low = self.lost_track = self.interrupted_low = False
         self.reset_track()
 
     def reset_track(self):
@@ -102,6 +102,7 @@ class FallSequence:
             if (person is not None and self.reference is not None and self.previous is not None
                     and t - self.previous[0] <= 350):
                 self.weak = True
+                self.interrupted_low |= self.low_since is not None
                 self.standing_since = None
                 return
             self.lost_track |= self.reference is not None
@@ -162,7 +163,7 @@ class FallSequence:
             decision, reason = 'unknown', 'insufficient_single_person_keypoints'
         elif self.standing_frames == 0:
             decision, reason = 'unknown', 'no_standing_reference'
-        elif (self.lost_track or self.weak
+        elif (self.lost_track or self.weak or self.interrupted_low
               or (self.recovery_until is not None and self.last_t < self.recovery_until)):
             decision, reason = 'unknown', 'interrupted_single_person_track'
         elif self.ever_low:

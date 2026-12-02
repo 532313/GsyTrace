@@ -28,7 +28,7 @@ configure_caption() {
         install -D -m 644 "$1/gsytrace-playback-caption.conf" "$caption_dropin"
     else
         rm -f "$caption_dropin"
-    fi
+    fi || return 1
     if [ -f "$1/gsytrace-care-detector.conf" ]; then
         install -D -m 644 "$1/gsytrace-care-detector.conf" /etc/systemd/system/gsytrace@care-detector.service.d/40-course.conf
     fi

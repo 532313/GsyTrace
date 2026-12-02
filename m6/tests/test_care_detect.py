@@ -84,6 +84,46 @@ class SequenceTests(unittest.TestCase):
         self.assertEqual(decision(frames)['decision'], 'unknown')
 
 
+    def test_weak_single_observation_requires_verified_continuity(self):
+        frames = movement(SIT)
+        frames[8]['people'][0]['score'] = .38
+        self.assertEqual(decision(frames)['decision'], 'clear')
+        self.assertEqual(decision(frames[:10])['decision'], 'unknown')
+        with_jump = copy.deepcopy(frames)
+        for sample in with_jump[9:]:
+            for point in sample['people'][0]['keypoints']:
+                point[0] += .5
+        self.assertEqual(decision(with_jump)['decision'], 'unknown')
+        for sample in frames[9:12]:
+            sample['people'][0]['score'] = .38
+        self.assertEqual(decision(frames)['decision'], 'unknown')
+
+    def test_weak_interval_does_not_count_toward_ground_hold(self):
+        frames = movement(DOWN, hold=3500)
+        frames[14]['people'][0]['keypoints'][5][2] = .21  # 1750 ms
+        recovery_ms = frames[15]['t_ms']
+        self.assertEqual(decision(frames[:22])['decision'], 'unknown')
+        result = decision(frames)
+        self.assertEqual(result['decision'], 'fall')
+        self.assertGreaterEqual(result['at_ms'], recovery_ms + 1250)
+
+    def test_only_unsupported_noise_can_be_discarded_as_a_second_candidate(self):
+        frames = movement(DOWN)
+        extra = copy.deepcopy(frames[10]['people'][0])
+        extra['score'] = .31
+        for point in extra['keypoints']:
+            point[2] = .10
+        frames[10]['people'].append(extra)
+        self.assertEqual(decision(frames)['decision'], 'fall')
+        extra['score'] = .65
+        self.assertEqual(decision(frames)['decision'], 'unknown')
+        extra['score'] = .31
+        extra['keypoints'][5][2] = extra['keypoints'][11][2] = .70
+        self.assertEqual(decision(frames)['decision'], 'unknown')
+        frames[10]['people'] = []
+        self.assertEqual(decision(frames)['decision'], 'unknown')
+
+
 class LiveTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
