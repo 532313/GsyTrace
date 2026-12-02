@@ -28,6 +28,9 @@ class CareStore:
                     updated_ms INTEGER NOT NULL
                 )""")
             conn.execute("CREATE INDEX IF NOT EXISTS care_deadlines ON care_events(state, deadline_ms)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS care_board_clock (
+                         device_id TEXT PRIMARY KEY, boot_id TEXT NOT NULL,
+                         mono_us INTEGER NOT NULL, seen_ms INTEGER NOT NULL)""")
             conn.commit()
 
     @contextmanager
@@ -74,8 +77,15 @@ class CareStore:
             raise CareError(404, "找不到这条事件。")
         return row
 
-    def board(self):
+    def board(self, clock_sample=None):
         with self.transaction() as (conn, now):
+            if clock_sample:
+                boot, monotonic_us = clock_sample
+                conn.execute("""INSERT INTO care_board_clock VALUES ('rv1106-01', ?, ?, ?)
+                            ON CONFLICT(device_id) DO UPDATE SET boot_id=excluded.boot_id,
+                            mono_us=excluded.mono_us, seen_ms=excluded.seen_ms
+                            WHERE boot_id<>excluded.boot_id OR mono_us<excluded.mono_us""",
+                             (boot, monotonic_us, now))
             row = conn.execute("""SELECT * FROM care_events
                    ORDER BY CASE state WHEN 'pending' THEN 0 WHEN 'notified' THEN 1 ELSE 2 END,
                             CASE WHEN state IN ('pending','notified') THEN created_ms END ASC,

@@ -142,7 +142,8 @@ int main(int argc, char **argv)
         ui_platform_close();
         return 1;
     }
-    if (ui_recorder_init(60, 0) < 0) {
+    /* The course detector starts after a recording closes. */
+    if (ui_recorder_init(care > 0 ? 12 : 60, 0) < 0) {
         perror("ui_recorder_init");
         care_client_stop();
         ui_platform_close();

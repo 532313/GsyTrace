@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+src=$(CDPATH= cd "$(dirname "$0")" && pwd)
+runtime=${GSY_RKNN_RUNTIME:-/opt/gsytrace/vlm-runtime}
+out=${1:?usage: build /path/to/gsy-pose}
+# shellcheck disable=SC2046
+"${CXX:-g++}" -std=c++17 -O2 -Wall -Wextra "$src/main.cpp" "$src/model.cpp" \
+    -I"$runtime" -L"$runtime" "-Wl,-rpath,$runtime" -lrknnrt \
+    $(pkg-config --cflags --libs libavformat libavcodec libavutil libswscale) -o "$out"

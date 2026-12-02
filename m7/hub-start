@@ -8,6 +8,11 @@ HOST=${HOST:-192.168.1.62}
 echo "starting $1 $(cat "$HERE/RELEASE") path=$HERE"
 case "$1" in
     sync) exec /usr/bin/python3 -Bu "$HERE/m3/hub.py" --host "$HOST" --port "${SYNC_PORT:-18865}" --db "$STATE/hub.db" --cache "$STATE/cache" ;;
+    care-detector)
+        exec /usr/bin/python3 -Bu "$HERE/m6/care_detect.py" --live --db "$STATE/hub.db" \
+            --cache "$STATE/cache" --care-db "${GSY_CARE_DB:-$STATE/care.db}" \
+            --pose "${GSY_CARE_POSE:?set the pose executable path}" \
+            --model "${GSY_CARE_MODEL:?set the pose model path}" ;;
     playback) exec /usr/bin/python3 -Bu "$HERE/m6/hub.py" --host "$HOST" --port "${PLAY_PORT:-18878}" --db "$STATE/hub.db" --cache "$STATE/cache" --audit "$STATE/clip.json" --m3 "$HERE/m3" --m4 "$HERE/m4" --sid "${PLAY_SESSION:-e548eb03-3b2b-4ff3-8f11-4105cd6c3490}" --start-ms "${PLAY_START_MS:-22000}" --seconds "${PLAY_SECONDS:-8}" ;;
     *) exit 2 ;;
 esac

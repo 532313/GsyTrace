@@ -18,6 +18,8 @@ static char action_id[37];
 static struct care_status latest;
 static CURL *client;
 static struct curl_slist *headers;
+static char boot_id[37];
+static time_t last_anchor_s;
 
 struct response {
     char body[2048];
@@ -99,10 +101,26 @@ static bool exchange(const char *action, struct care_status *next)
         curl_easy_setopt(client, CURLOPT_POSTFIELDS, action);
     else
         curl_easy_setopt(client, CURLOPT_HTTPGET, 1L);
+    /* The recorder timestamps frames with CLOCK_MONOTONIC on this boot. */
+    struct timespec stamp = {0};
+    char value[96];
+    struct curl_slist anchor = {.data = value, .next = headers};
+    bool send_clock = !action && boot_id[0] && clock_gettime(CLOCK_MONOTONIC, &stamp) == 0 &&
+                      (!last_anchor_s || stamp.tv_sec - last_anchor_s >= 5);
+    if (send_clock) {
+        long long us = (long long)stamp.tv_sec * 1000000 + stamp.tv_nsec / 1000;
+        snprintf(value, sizeof(value), "X-Gsy-Clock: %s %lld", boot_id, us);
+        curl_easy_setopt(client, CURLOPT_HTTPHEADER, &anchor);
+    }
     long code = 0;
-    if (curl_easy_perform(client) != CURLE_OK ||
+    CURLcode result = curl_easy_perform(client);
+    if (send_clock)
+        curl_easy_setopt(client, CURLOPT_HTTPHEADER, headers);
+    if (result != CURLE_OK ||
         curl_easy_getinfo(client, CURLINFO_RESPONSE_CODE, &code) != CURLE_OK || code != 200)
         return false;
+    if (send_clock)
+        last_anchor_s = stamp.tv_sec;
 
     struct json_object *root = json_tokener_parse(reply.body);
     bool ok = parse_event(root, next);
@@ -172,6 +190,12 @@ static int configure(const char *base, const char *path)
             return -1;
     if (snprintf(endpoint, sizeof(endpoint), "%s/api/care/board", base) >= (int)sizeof(endpoint))
         return -1;
+    FILE *boot = fopen("/proc/sys/kernel/random/boot_id", "r");
+    if (boot) {
+        if (!fgets(boot_id, sizeof(boot_id), boot) || !valid_id(boot_id))
+            boot_id[0] = '\0';
+        fclose(boot);
+    }
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
         return -1;
     client = curl_easy_init();

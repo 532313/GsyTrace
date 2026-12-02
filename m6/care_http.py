@@ -55,7 +55,19 @@ class CareAPI:
             return True
         try:
             if handler.command == 'GET':
-                result = {'event': self.store.board()} if path == BOARD else {'events': self.store.family()}
+                if path == BOARD:
+                    sample = None
+                    clock = handler.headers.get_all('X-Gsy-Clock', [])
+                    if clock:
+                        if len(clock) != 1:
+                            raise CareError(400, '时钟信息无效。')
+                        boot, mono = clock[0].split()
+                        if str(UUID(boot)) != boot or not re.fullmatch(r'[0-9]{1,18}', mono):
+                            raise CareError(400, '时钟信息无效。')
+                        sample = (boot, int(mono))
+                    result = {'event': self.store.board(sample)}
+                else:
+                    result = {'events': self.store.family()}
             else:
                 if handler.headers.get_content_type() != 'application/json':
                     raise CareError(415, '请求须使用 JSON。')

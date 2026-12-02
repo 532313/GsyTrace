@@ -24,7 +24,11 @@ owned() {
 spawn() {
     name=$1; shift
     if owned "$name"; then return; fi
-    if pidof "$name" >/dev/null 2>&1; then echo "$name already running outside this release" >&2; return 1; fi
+    if pidof "$name" >/dev/null 2>&1; then
+        # BusyBox can still list an exiting process after /proc/PID/exe is gone.
+        sleep 1
+        if pidof "$name" >/dev/null 2>&1; then echo "$name already running outside this release" >&2; return 1; fi
+    fi
     nohup "$HERE/bin/$name" "$@" 8>&- 9>&- </dev/null >"$RUN/$name.log" 2>&1 &
     echo "$!" >"$RUN/$name.pid"
     sleep 1

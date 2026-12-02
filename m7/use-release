@@ -6,6 +6,9 @@ base=/opt/gsytrace
 [ "$(dirname "$target")" = "$base/releases" ] || { echo "extract under $base/releases" >&2; exit 2; }
 role=$(cat "$target/ROLE")
 case "$role" in rv1106|rk3576) ;; *) exit 2;; esac
+if [ "$role" = rv1106 ] && [ -r /oem/usr/lib/librockit.so ]; then
+    export LD_LIBRARY_PATH="/oem/usr/lib:/oem/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
 exec 8>"$base/switch.lock"
 flock -x 8
 (cd "$target" && sha256sum -c FILES.sha256 >/dev/null)
@@ -25,6 +28,9 @@ configure_caption() {
         install -D -m 644 "$1/gsytrace-playback-caption.conf" "$caption_dropin"
     else
         rm -f "$caption_dropin"
+    fi
+    if [ -f "$1/gsytrace-care-detector.conf" ]; then
+        install -D -m 644 "$1/gsytrace-care-detector.conf" /etc/systemd/system/gsytrace@care-detector.service.d/40-course.conf
     fi
 }
 up() {

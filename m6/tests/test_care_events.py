@@ -112,6 +112,19 @@ class HTTPTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_only_board_can_anchor_capture_time(self):
+        path = '/api/care/board'
+        boot = '07136f96-5397-40ee-bfac-910f6602ed9c'
+        header = {'X-Gsy-Clock': boot + ' 123456'}
+        self.assertEqual(self.request(path, self.family, headers=header)[0], 401)
+        self.assertEqual(self.request(path, self.board, headers={'X-Gsy-Clock': 'bad'})[0], 400)
+        self.assertEqual(self.request(path, self.board, headers=header)[0], 200)
+        self.now += 5
+        self.request(path, self.board, headers={'X-Gsy-Clock': boot + ' 1'})
+        with sqlite3.connect(self.store.db) as db:
+            self.assertEqual(db.execute('SELECT boot_id,mono_us,seen_ms FROM care_board_clock').fetchone(),
+                             (boot, 123456, 400000))
+
     def test_roles_and_http_flow(self):
         bp, fp = '/api/care/board', '/api/care/family'
         event = self.store.create('test', 10)
