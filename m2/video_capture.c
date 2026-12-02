@@ -6,11 +6,11 @@
 #include "mp4_segmenter.h"
 #include "video_queue.h"
 
-#include "rk_aiq_user_api2_sysctl.h"
+#include "video_input.h"
 #include "rk_mpi_mb.h"
 #include "rk_mpi_sys.h"
 #include "rk_mpi_venc.h"
-#include "rk_mpi_vi.h"
+
 
 #include "recorder.h"
 
@@ -75,7 +75,6 @@ int video_capture_run(struct recorder *r)
         HEIGHT = 1080,
         FPS = 25
     };
-    bool isp = false, mpi = false, dev = false, vi = false;
     bool venc = false, recv = false, bind = false;
     int result = 1;
     struct video_queue queue;
@@ -83,60 +82,12 @@ int video_capture_run(struct recorder *r)
     pthread_t writer_tid;
     bool queue_ready = false, writer_started = false;
     unsigned enqueued = 0;
-    rk_aiq_sys_ctx_t *aiq = NULL;
     MPP_CHN_S source = {RK_ID_VI, 0, 0};
     MPP_CHN_S encoder = {RK_ID_VENC, 0, 0};
 
-    /* 1. 找到摄像头，启动 ISP。 */
-    rk_aiq_static_info_t sensor = {0};
-    CHECK(rk_aiq_uapi2_sysctl_enumStaticMetasByPhyId(0, &sensor));
-    const char *name = sensor.sensor_info.sensor_name;
-    printf("sensor=%s\n", name);
-    rk_aiq_uapi2_sysctl_preInit_devBufCnt(name, "rkraw_rx", 2);
-    aiq = rk_aiq_uapi2_sysctl_init(name, "/etc/iqfiles", NULL, NULL);
-    if (!aiq)
-    {
-        fprintf(stderr, "ISP init failed\n");
-        goto done;
-    }
-    CHECK(rk_aiq_uapi2_sysctl_prepare(aiq, 0, 0, RK_AIQ_WORKING_MODE_NORMAL));
-    CHECK(rk_aiq_uapi2_sysctl_start(aiq));
-    isp = true;
-
-    /* 2. 让 VI 在通道 0 提供 NV12 画面。 */
-    CHECK(RK_MPI_SYS_Init());
-    mpi = true;
-
-    VI_DEV_ATTR_S device = {0};
-    int configured = RK_MPI_VI_GetDevAttr(0, &device);
-    if (configured == RK_ERR_VI_NOT_CONFIG)
-    {
-        CHECK(RK_MPI_VI_SetDevAttr(0, &device));
-    }
-    else if (configured != RK_SUCCESS)
-    {
-        fprintf(stderr, "GetDevAttr failed: 0x%08x\n", (unsigned)configured);
-        goto done;
-    }
-
-    CHECK(RK_MPI_VI_EnableDev(0));
-    dev = true;
-    VI_DEV_BIND_PIPE_S pipe = {.u32Num = 1, .PipeId = {0}};
-    CHECK(RK_MPI_VI_SetDevBindPipe(0, &pipe));
-
-    VI_CHN_ATTR_S capture = {0};
-    capture.stIspOpt.u32BufCount = 2;
-    capture.stIspOpt.enMemoryType = VI_V4L2_MEMORY_TYPE_DMABUF;
-    capture.stSize.u32Width = WIDTH;
-    capture.stSize.u32Height = HEIGHT;
-    capture.enPixelFormat = RK_FMT_YUV420SP;
-    capture.enCompressMode = COMPRESS_MODE_NONE;
-    capture.stFrameRate.s32SrcFrameRate = -1;
-    capture.stFrameRate.s32DstFrameRate = -1;
-
-    CHECK(RK_MPI_VI_SetChnAttr(0, 0, &capture));
-    CHECK(RK_MPI_VI_EnableChn(0, 0));
-    vi = true;
+    struct video_input *input = video_input_open(WIDTH, HEIGHT);
+    if (!input)
+        return 1;
 
     /* 3. 创建 H.264 编码通道，绑定 VI → VENC。 */
     VENC_CHN_ATTR_S config = {0};
@@ -319,16 +270,7 @@ done:
         RK_MPI_VENC_StopRecvFrame(0);
     if (venc)
         RK_MPI_VENC_DestroyChn(0);
-    if (vi)
-        RK_MPI_VI_DisableChn(0, 0);
-    if (dev)
-        RK_MPI_VI_DisableDev(0);
-    if (mpi)
-        RK_MPI_SYS_Exit();
-    if (isp)
-        rk_aiq_uapi2_sysctl_stop(aiq, false);
-    if (aiq)
-        rk_aiq_uapi2_sysctl_deinit(aiq);
+    video_input_close(input);
 
     return result;
 }

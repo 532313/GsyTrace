@@ -34,7 +34,13 @@ configure_caption() {
     fi
 }
 up() {
-    if [ "$role" = rv1106 ]; then "$1/rv-app" start; return; fi
+    if [ "$role" = rv1106 ]; then
+        if [ -x "$1/S98gsycare" ]; then
+            install -m 755 "$1/S98gsycare" /etc/init.d/S98gsycare || return 1
+        fi
+        "$1/rv-app" start
+        return
+    fi
     install -m 644 "$1/gsytrace@.service" /etc/systemd/system/gsytrace@.service &&
         configure_caption "$1" &&
         systemctl daemon-reload && systemctl start $units &&

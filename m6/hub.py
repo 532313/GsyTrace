@@ -278,6 +278,14 @@ class HubServer(ThreadingHTTPServer):
 
 
 class ClipHandler(BaseHTTPRequestHandler):
+    disable_nagle_algorithm = True
+
+    def log_request(self, code='-', size='-'):
+        # Continuous frames and telemetry are counted, without high-rate journal writes.
+        if self.path in ('/api/care/frame', '/api/care/stream') and code in (200, 202):
+            return
+        super().log_request(code, size)
+
     def respond(self, status, payload, content_type):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -408,4 +416,8 @@ if __name__ == "__main__":
             server.care = CareAPI.from_environment()
         server.playback = Playback(cfg)
         print("LISTEN", server.server_address, cfg.sid, flush=True)
-        server.serve_forever()
+        try:
+            server.serve_forever()
+        finally:
+            if server.care is not None and server.care.live is not None:
+                server.care.live.close()

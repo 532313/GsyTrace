@@ -69,6 +69,51 @@ struct Decoder {
     }
 };
 
+// A single model and MJPEG decoder serve the lifetime of the pipe. Each request
+// is a four-byte network-order length and one complete JPEG; replies are JSONL.
+void stream_jpegs(const char *model_path)
+{
+    av_log_set_level(AV_LOG_ERROR);
+    Decoder video;
+    const AVCodec *decoder = avcodec_find_decoder(AV_CODEC_ID_MJPEG);
+    if (!decoder || !video.frame || !video.packet)
+        throw std::runtime_error("MJPEG decoder unavailable");
+    video.codec = avcodec_alloc_context3(decoder);
+    if (!video.codec) throw std::bad_alloc();
+    video.codec->thread_count = 1;
+    video.codec->max_pixels = 1920 * 1080;
+    check(avcodec_open2(video.codec, decoder, nullptr), "open MJPEG decoder");
+    pose::Model model;
+    model.load(model_path);
+    std::vector<uint8_t> rgb(pose::side * pose::side * 3);
+    for (;;) {
+        uint8_t header[4];
+        if (!std::cin.read(reinterpret_cast<char *>(header), sizeof(header))) {
+            if (std::cin.eof() && std::cin.gcount() == 0) return;
+            throw std::runtime_error("incomplete JPEG header");
+        }
+        uint32_t bytes = (uint32_t(header[0]) << 24) | (uint32_t(header[1]) << 16)
+                       | (uint32_t(header[2]) << 8) | header[3];
+        if (bytes < 4 || bytes > 512 * 1024) throw std::runtime_error("invalid JPEG length");
+        check(av_new_packet(video.packet, bytes), "allocate JPEG");
+        if (!std::cin.read(reinterpret_cast<char *>(video.packet->data), bytes))
+            throw std::runtime_error("incomplete JPEG");
+        check(avcodec_send_packet(video.codec, video.packet), "submit JPEG");
+        av_packet_unref(video.packet);
+        check(avcodec_receive_frame(video.codec, video.frame), "decode JPEG");
+        auto &f = *video.frame;
+        pose::Letterbox box(f.width, f.height);
+        video.rgb(box, rgb);
+        std::ostringstream row;
+        row << std::fixed << std::setprecision(5) << "{\"width\":" << f.width
+            << ",\"height\":" << f.height << ",\"people\":";
+        model.infer(rgb.data(), box, row);
+        std::cout << row.str() << "}" << std::endl;
+        if (!std::cout) throw std::runtime_error("cannot write pose results");
+        av_frame_unref(video.frame);
+    }
+}
+
 void run(const char *model_path,const char *video_path,int fps)
 {
     Decoder video;
@@ -128,6 +173,10 @@ void run(const char *model_path,const char *video_path,int fps)
 int main(int argc,char **argv)
 {
     try {
+        if (argc == 4 && std::string(argv[1]) == "--model" && std::string(argv[3]) == "--jpeg-stream") {
+            stream_jpegs(argv[2]);
+            return 0;
+        }
         std::string model,video;
         int fps=8;
         for (int i=1;i<argc;i+=2) {

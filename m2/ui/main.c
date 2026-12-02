@@ -4,10 +4,15 @@
 #include "recorder_client.h"
 #include "lvgl.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 LV_FONT_DECLARE(gsy_ui_font);
+LV_FONT_DECLARE(gsy_care_font);
 
 static lv_obj_t *state_label;
 static lv_obj_t *elapsed_label;
@@ -15,6 +20,10 @@ static lv_obj_t *error_label;
 static lv_obj_t *start_button;
 static lv_obj_t *stop_button;
 static bool status_only;
+static bool continuous;
+static bool pause_write_error;
+static lv_obj_t *pause_label;
+static const char pause_file[] = "/etc/gsytrace/care-paused";
 
 static void update_label(lv_obj_t *label, const char *text)
 {
@@ -35,6 +44,21 @@ static void refresh(lv_timer_t *timer)
 {
     (void)timer;
     care_panel_refresh();
+    if (continuous) {
+        struct care_status state;
+        care_client_get(&state);
+        bool paused = access(pause_file, F_OK) == 0;
+        const char *message = "正在连接检测服务";
+        if (pause_write_error)
+            message = "操作失败";
+        else if (paused)
+            message = "检测已暂停";
+        else if (state.online && state.monitor_online)
+            message = "持续检测中";
+        update_label(state_label, message);
+        update_label(pause_label, paused ? "恢复检测" : "暂停检测");
+        return;
+    }
     static const char *const states[] = {"空闲", "启动中", "录制中", "收尾中"};
     static char logged_error[160];
     struct ui_snapshot snapshot;
@@ -78,6 +102,22 @@ static void stop_clicked(lv_event_t *event)
         refresh(NULL);
 }
 
+static void toggle_monitor(lv_event_t *event)
+{
+    (void)event;
+    pause_write_error = false;
+    if (unlink(pause_file) < 0) {
+        if (errno == ENOENT) {
+            int fd = open(pause_file, O_WRONLY | O_CREAT | O_EXCL, 0600);
+            if (fd < 0 || close(fd) < 0)
+                pause_write_error = true;
+        } else {
+            pause_write_error = true;
+        }
+    }
+    refresh(NULL);
+}
+
 static lv_obj_t *make_button(lv_obj_t *screen, const char *text,
                             int x, uint32_t color, lv_event_cb_t on_click)
 {
@@ -104,9 +144,16 @@ static void create_screen(void)
     lv_obj_set_style_text_color(screen, lv_color_white(), 0);
 
     state_label = lv_label_create(screen);
-    lv_obj_set_style_text_font(state_label, &gsy_ui_font, 0);
+    lv_obj_set_style_text_font(state_label, continuous ? &gsy_care_font : &gsy_ui_font, 0);
     lv_obj_set_style_text_color(state_label, lv_color_white(), 0);
     lv_obj_align(state_label, LV_ALIGN_TOP_MID, 0, 24);
+    if (continuous) {
+        lv_obj_t *toggle = make_button(screen, "", 0, 0x217360, toggle_monitor);
+        set_button_enabled(toggle, true);
+        pause_label = lv_obj_get_child(toggle, 0);
+        lv_obj_set_style_text_font(pause_label, &gsy_care_font, 0);
+        return;
+    }
 
     elapsed_label = lv_label_create(screen);
     lv_obj_set_style_text_color(elapsed_label, lv_color_hex(0xc0d4e9), 0);
@@ -142,8 +189,10 @@ int main(int argc, char **argv)
         ui_platform_close();
         return 1;
     }
-    /* The course detector starts after a recording closes. */
-    if (ui_recorder_init(care > 0 ? 12 : 60, 0) < 0) {
+    const char *mode = getenv("GSY_CARE_CONTINUOUS");
+    continuous = !status_only && mode && strcmp(mode, "1") == 0;
+    if ((continuous && care != 1) ||
+        (!continuous && ui_recorder_init(care > 0 ? 12 : 60, 0) < 0)) {
         perror("ui_recorder_init");
         care_client_stop();
         ui_platform_close();
@@ -158,7 +207,8 @@ int main(int argc, char **argv)
         ui_platform_run();
         lv_timer_delete(timer);
     }
-    ui_recorder_deinit();
+    if (!continuous)
+        ui_recorder_deinit();
     care_client_stop();
     ui_platform_close();
     return timer ? 0 : 1;

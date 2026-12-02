@@ -52,7 +52,7 @@ class CareStore:
         event['remaining_s'] = max(0, (row['deadline_ms'] - now + 999) // 1000) if row['state'] == 'pending' else 0
         return event
 
-    def create(self, source, timeout_s, event_key=None):
+    def create(self, source, timeout_s, event_key=None, *, only_if_idle=False):
         if source not in ('test', 'fall') or type(timeout_s) is not int or not 1 <= timeout_s <= 3600:
             raise ValueError("expected test/fall and a confirmation window of 1..3600 seconds")
         if event_key is not None and (not isinstance(event_key, str) or not 1 <= len(event_key) <= 256):
@@ -64,6 +64,9 @@ class CareStore:
                     if row['source'] != source:
                         raise ValueError("event key already used by another source")
                     return self.present(row, now)
+            if only_if_idle and conn.execute(
+                    "SELECT 1 FROM care_events WHERE state IN ('pending','notified') LIMIT 1").fetchone():
+                return None
             event_id = str(uuid4())
             conn.execute("""INSERT INTO care_events (id,event_key,source,state,created_ms,deadline_ms,updated_ms)
                             VALUES (?,?,?,'pending',?,?,?)""",

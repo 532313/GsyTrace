@@ -9,6 +9,7 @@ struct care_status {
     char id[37];
     int remaining_s;
     bool online;
+    bool monitor_online;
     bool sending;
     bool test;
 };

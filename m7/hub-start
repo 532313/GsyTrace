@@ -9,6 +9,8 @@ echo "starting $1 $(cat "$HERE/RELEASE") path=$HERE"
 case "$1" in
     sync) exec /usr/bin/python3 -Bu "$HERE/m3/hub.py" --host "$HOST" --port "${SYNC_PORT:-18865}" --db "$STATE/hub.db" --cache "$STATE/cache" ;;
     care-detector)
+        # Continuous JPEGs are analysed by the persistent worker in the playback service.
+        [ "${GSY_CARE_CONTINUOUS:-0}" != 1 ] || exit 0
         exec /usr/bin/python3 -Bu "$HERE/m6/care_detect.py" --live --db "$STATE/hub.db" \
             --cache "$STATE/cache" --care-db "${GSY_CARE_DB:-$STATE/care.db}" \
             --pose "${GSY_CARE_POSE:?set the pose executable path}" \

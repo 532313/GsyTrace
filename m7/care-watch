@@ -1,0 +1,34 @@
+#!/bin/sh
+# Keep a single sender alive. Reopen the sensor after a camera error and
+# release it completely when the resident pauses monitoring.
+set -u
+here=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
+run=/tmp/gsytrace-release
+pause=/etc/gsytrace/care-paused
+child=
+stop_camera() {
+    if [ -n "$child" ]; then
+        kill -TERM "$child" 2>/dev/null || :
+        wait "$child" || :
+        child=
+    fi
+    rm -f "$run/care-camera.pid"
+}
+trap 'exit 0' TERM INT
+trap 'stop_camera' EXIT
+while :; do
+    if [ -e "$pause" ]; then
+        [ -z "$child" ] || stop_camera
+    elif [ -z "$child" ]; then
+        "$here/care-stream" &
+        child=$!
+        echo "$child" > "$run/care-camera.pid.tmp"
+        mv "$run/care-camera.pid.tmp" "$run/care-camera.pid"
+    elif ! kill -0 "$child" 2>/dev/null; then
+        wait "$child" || :
+        child=
+        rm -f "$run/care-camera.pid"
+        sleep 2
+    fi
+    sleep .5
+done

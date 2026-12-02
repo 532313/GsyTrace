@@ -66,6 +66,10 @@ static bool parse_event(struct json_object *root, struct care_status *status)
     struct json_object *event;
     if (!root || !json_object_object_get_ex(root, "event", &event))
         return false;
+    struct json_object *monitor;
+    if (json_object_object_get_ex(root, "monitor_online", &monitor) &&
+        json_object_is_type(monitor, json_type_boolean))
+        status->monitor_online = json_object_get_boolean(monitor);
     if (!event)
         return true;
 

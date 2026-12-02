@@ -32,7 +32,7 @@ opts=(-DCMAKE_TOOLCHAIN_FILE="$src/cmake/rv1106-toolchain.cmake" -DCMAKE_C_COMPI
 maps="-ffile-prefix-map=$src=/src -ffile-prefix-map=$work=/build"
 opts+=("-DCMAKE_C_FLAGS=$maps" "-DCMAKE_CXX_FLAGS=$maps")
 cmake -S . -B "$work/main" "${opts[@]}" -DGSY_BUILD_M2_UI=ON -DGSY_BUILD_M3=ON -DGSY_RELEASE_ID="$version+$id"
-cmake --build "$work/main" -j"${JOBS:-6}" --target m2-recorder m2-ctl m2-ui m3-sync m3-originals m3-catalog
+cmake --build "$work/main" -j"${JOBS:-6}" --target m2-recorder m2-ctl m2-ui care-stream m3-sync m3-originals m3-catalog
 cmake -S m6 -B "$work/player" "${opts[@]}" -DGSY_PROJECT="$src"
 cmake --build "$work/player" -j"${JOBS:-6}" --target m6-player
 wheel=m7/vendor/websockets-13.1-py3-none-any.whl
@@ -45,7 +45,7 @@ for role in rv1106 rk3576; do
     install -m755 m7/use-release "$dir/"
     if [[ $role == rv1106 ]]; then
         mkdir "$dir/bin"
-        for n in m2-recorder m2-ctl m2-ui m3-sync m3-originals m3-catalog; do
+        for n in m2-recorder m2-ctl m2-ui care-stream m3-sync m3-originals m3-catalog; do
             install "$work/main/$n" "$dir/bin/"
         done
         install "$work/player/m6-player" "$dir/bin/"
@@ -56,6 +56,8 @@ for role in rv1106 rk3576; do
             "$tc-readelf" -d "$elf" | grep NEEDED >>"$out/elf.log"
         done
         install -m755 m7/rv-app "$dir/"
+        install -m755 m7/care-watch "$dir/bin/"
+        install -m755 m7/S98gsycare "$dir/"
         cp m2/ui/font-LICENSE "$dir/"
     else
         for m in m3 m4 m5 m6; do

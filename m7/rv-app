@@ -13,13 +13,22 @@ DEVICE=rv1106-01
 if [ -f /etc/gsytrace/edge.conf ]; then . /etc/gsytrace/edge.conf; fi
 if [ -r /etc/gsytrace/care-board.env ]; then
     . /etc/gsytrace/care-board.env
-    export GSY_CARE_HUB_URL GSY_CARE_BOARD_TOKEN_FILE
+    export GSY_CARE_HUB_URL GSY_CARE_BOARD_TOKEN_FILE GSY_CARE_CONTINUOUS
 fi
+if [ -r /oem/usr/lib/librockit.so ]; then
+    export LD_LIBRARY_PATH="/oem/usr/lib:/oem/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+continuous() { [ "${GSY_CARE_CONTINUOUS:-0}" = 1 ]; }
 owned() {
     [ -s "$RUN/$1.pid" ] || return 1
     pid=$(cat "$RUN/$1.pid")
     case "$pid" in ''|*[!0-9]*) return 1;; esac
-    [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$HERE/bin/$1" ]
+    if [ "$1" = care-watch ]; then
+        [ -r "/proc/$pid/cmdline" ] &&
+            [ "$(tr '\000' '\n' <"/proc/$pid/cmdline" | sed -n '2p')" = "$HERE/bin/care-watch" ]
+    else
+        [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$HERE/bin/$1" ]
+    fi
 }
 spawn() {
     name=$1; shift
@@ -47,6 +56,16 @@ halt() {
 }
 status() {
     cat "$HERE/RELEASE"
+    if continuous; then
+        owned care-watch || { echo "continuous supervisor offline" >&2; return 1; }
+        if [ -e /etc/gsytrace/care-paused ]; then echo "camera=paused"
+        elif [ -s "$RUN/care-camera.pid" ] &&
+             [ "$(readlink "/proc/$(cat "$RUN/care-camera.pid")/exe")" = "$HERE/bin/care-stream" ]; then
+            echo "camera=running"
+        else echo "camera=starting"; fi
+        owned m2-ui && { echo "screen=care pid=$pid"; return 0; }
+        echo "care screen offline" >&2; return 1
+    fi
     for n in m2-recorder m3-sync m3-originals; do
         owned "$n" || { echo "$n missing" >&2; return 1; }
         echo "$n $pid $(readlink "/proc/$pid/exe")"
@@ -70,6 +89,17 @@ screen() {
 }
 case "${1:-}" in
     start)
+        if continuous; then
+            if pidof m2-recorder >/dev/null; then
+                sleep 1
+                if pidof m2-recorder >/dev/null; then echo "recording service already active" >&2; exit 1; fi
+            fi
+            # Start the resident's confirmation screen before opening the camera.
+            screen m2-ui
+            spawn care-watch
+            status
+            exit
+        fi
         grep -q ' /mnt/sdcard ' /proc/mounts || { echo "SD not mounted"; exit 1; }
         mkdir -p "$DATA"
         spawn m2-recorder serve
@@ -77,9 +107,16 @@ case "${1:-}" in
         spawn m3-originals "ws://$HOST:$SYNC_PORT/originals" "$DEVICE" "$DATA"
         if ! owned m6-player; then screen m2-ui; fi
         status ;;
-    stop) idle; halt m2-ui; halt m6-player; halt m3-sync; halt m3-originals; halt m2-recorder ;;
-    play) idle; halt m2-ui; screen m6-player "$HOST" "$PLAY_PORT" ;;
+    stop) idle; halt care-watch; halt m2-ui; halt m6-player; halt m3-sync; halt m3-originals; halt m2-recorder ;;
+    pause)
+        continuous || exit 2
+        touch /etc/gsytrace/care-paused
+        for n in $(seq 1 8); do [ -e "$RUN/care-camera.pid" ] || exit 0; sleep 1; done
+        echo "camera is still shutting down" >&2; exit 1 ;;
+    resume) continuous || exit 2; rm -f /etc/gsytrace/care-paused ;;
+    play) if continuous; then echo "care screen is active" >&2; exit 1; fi
+        idle; halt m2-ui; screen m6-player "$HOST" "$PLAY_PORT" ;;
     screen) halt m6-player; screen m2-ui ;;
     status) status ;;
-    *) echo "usage: rv-app start|stop|status|play|screen" >&2; exit 2 ;;
+    *) echo "usage: rv-app start|stop|status|pause|resume|play|screen" >&2; exit 2 ;;
 esac
