@@ -3,6 +3,9 @@
 if(TARGET m2-ui)
   target_sources(m2-ui PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/ui_font.c"
+    "${CMAKE_CURRENT_LIST_DIR}/care_font.c"
+    "${CMAKE_CURRENT_LIST_DIR}/care_panel.c"
+    "${CMAKE_CURRENT_LIST_DIR}/care_client.c"
     "${CMAKE_CURRENT_LIST_DIR}/recorder_client.c"
     "${CMAKE_CURRENT_LIST_DIR}/../control_io.c"
   )
@@ -14,5 +17,6 @@ if(TARGET m2-ui)
   target_link_libraries(m2-ui PRIVATE
     Threads::Threads
     "${STAGING}/usr/lib/libjson-c.so"
+    "${STAGING}/usr/lib/libcurl.so"
   )
 endif()

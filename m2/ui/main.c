@@ -1,4 +1,6 @@
 #include "platform.h"
+#include "care_client.h"
+#include "care_panel.h"
 #include "recorder_client.h"
 #include "lvgl.h"
 
@@ -32,6 +34,7 @@ static void set_button_enabled(lv_obj_t *button, bool enabled)
 static void refresh(lv_timer_t *timer)
 {
     (void)timer;
+    care_panel_refresh();
     static const char *const states[] = {"空闲", "启动中", "录制中", "收尾中"};
     static char logged_error[160];
     struct ui_snapshot snapshot;
@@ -133,12 +136,21 @@ int main(int argc, char **argv)
     }
     if (ui_platform_init(UI_BOARD_FB, touch) < 0)
         return 1;
+    int care = status_only ? 0 : care_client_start();
+    if (care < 0) {
+        fprintf(stderr, "Invalid care service configuration or token file\n");
+        ui_platform_close();
+        return 1;
+    }
     if (ui_recorder_init(60, 0) < 0) {
         perror("ui_recorder_init");
+        care_client_stop();
         ui_platform_close();
         return 1;
     }
     create_screen();
+    if (care > 0)
+        care_panel_create(lv_screen_active());
     refresh(NULL);
     lv_timer_t *timer = lv_timer_create(refresh, 100, NULL);
     if (timer) {
@@ -146,6 +158,7 @@ int main(int argc, char **argv)
         lv_timer_delete(timer);
     }
     ui_recorder_deinit();
+    care_client_stop();
     ui_platform_close();
     return timer ? 0 : 1;
 }

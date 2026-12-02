@@ -262,6 +262,21 @@ class Playback:
             return payload
 
 
+class HubServer(ThreadingHTTPServer):
+    care = None
+    next_care_tick = 0
+
+    def service_actions(self):
+        super().service_actions()
+        now = time.monotonic()
+        if self.care is not None and now >= self.next_care_tick:
+            self.next_care_tick = now + 1
+            try:
+                self.care.store.expire()
+            except sqlite3.Error as error:
+                print("CARE_TIMER_ERROR", str(error), flush=True)
+
+
 class ClipHandler(BaseHTTPRequestHandler):
     def respond(self, status, payload, content_type):
         self.send_response(status)
@@ -293,6 +308,8 @@ class ClipHandler(BaseHTTPRequestHandler):
         return host[0] if len(host) == 1 and host[0] in allowed else None
 
     def do_GET(self):
+        if self.server.care is not None and self.server.care.serve(self):
+            return
         playback = self.server.playback
         if self.path == "/clip":
             choice = playback.selected()
@@ -321,6 +338,8 @@ class ClipHandler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
+        if self.server.care is not None and self.server.care.serve(self):
+            return
         if self.path not in ("/api/selection", "/api/frame/preview", "/api/frame/infer"):
             self.send_error(404)
             return
@@ -383,7 +402,10 @@ if __name__ == "__main__":
         p.error("expected 1..30 seconds and nonnegative start-ms")
     m5 = Path(__file__).resolve().parents[1] / "m5"
     sys.path[:0] = [str(cfg.m3.resolve()), str(cfg.m4.resolve()), str(m5)]
-    with ThreadingHTTPServer((cfg.host, cfg.port), ClipHandler) as server:
+    with HubServer((cfg.host, cfg.port), ClipHandler) as server:
+        if os.environ.get("GSY_CARE_DB"):
+            from care_http import CareAPI
+            server.care = CareAPI.from_environment()
         server.playback = Playback(cfg)
         print("LISTEN", server.server_address, cfg.sid, flush=True)
         server.serve_forever()

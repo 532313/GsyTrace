@@ -11,6 +11,10 @@ PLAY_PORT=18878
 DATA=/mnt/sdcard/gsytrace-m2
 DEVICE=rv1106-01
 if [ -f /etc/gsytrace/edge.conf ]; then . /etc/gsytrace/edge.conf; fi
+if [ -r /etc/gsytrace/care-board.env ]; then
+    . /etc/gsytrace/care-board.env
+    export GSY_CARE_HUB_URL GSY_CARE_BOARD_TOKEN_FILE
+fi
 owned() {
     [ -s "$RUN/$1.pid" ] || return 1
     pid=$(cat "$RUN/$1.pid")
