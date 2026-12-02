@@ -114,6 +114,66 @@ class StreamTests(unittest.TestCase):
         self.t += 3.5
         self.assertFalse(self.live.online())
 
+    def test_delayed_anchor_does_not_reject_an_on_time_frame(self):
+        # Boot at 10s already has a prompt anchor. A later GET takes 500 ms
+        # while a JPEG captured afterwards arrives in only 40 ms.
+        self.t = 15.5
+        self.live.note_clock(self.boot, 15_000_000)
+        self.t = 15.60
+        self.live.offer(self.boot, self.stream, 15_560_000, b'x')
+        self.wait_frame(15_560_000)
+        stats = self.live.status()
+        self.assertEqual(stats['last_received_ms'] - stats['last_captured_ms'], 40)
+        for stamp in (15_560_000, 15_853_000):
+            with self.assertRaises(CareError):
+                self.live.offer(self.boot, self.stream, stamp, b'x')
+        self.t = 20
+        with self.assertRaises(CareError):
+            self.live.offer(self.boot, self.stream, 18_400_000, b'x')
+        stats = self.live.status()
+        self.assertEqual([stats['rejected_' + case] for case in ('future', 'stale', 'order')], [1, 1, 1])
+
+    def test_offset_window_expires_and_boot_changes_discard_old_data(self):
+        # After the 60-second window the initial offset (0) no longer wins.
+        # The small sustained offset models drift between the two clocks.
+        for t in range(15, 78, 5):
+            self.t = float(t)
+            self.live.note_clock(self.boot, t * 1_000_000 - 60_000)
+        self.live.offer(self.boot, self.stream, 74_900_000, b'x')
+        self.wait_frame(74_900_000)
+        stats = self.live.status()
+        self.assertEqual(stats['last_received_ms'] - stats['last_captured_ms'], 40)
+        self.t += 17
+        with self.assertRaises(CareError):
+            self.live.offer(self.boot, self.stream, 91_900_000, b'x')
+        # An RV-only sleep changes the offset discontinuously. The missing
+        # heartbeat expires the old mapping, even when the boot UUID survives.
+        self.live.note_clock(self.boot, 75_400_000)
+        self.live.offer(self.boot, self.stream, 75_400_000, b'x')
+        self.wait_frame(75_400_000)
+        self.assertEqual(self.live.status()['last_captured_ms'], self.live.status()['last_received_ms'])
+        new_boot = str(uuid4())
+        self.live.note_clock(new_boot, 125_000)
+        self.live.note_clock(self.boot, 75_600_000)
+        with self.assertRaises(CareError):
+            self.live.offer(self.boot, self.stream, 75_600_000, b'x')
+        self.live.offer(new_boot, str(uuid4()), 125_000, b'x')
+        self.wait_frame(125_000)
+
+    def test_host_and_board_sleep_do_not_splice_short_source_interval(self):
+        samples = movement(DOWN)
+        self.push(samples[:12])
+        old_time = self.t
+        self.t += 17
+        for ix, sample in enumerate(samples[12:], start=1):
+            self.t += .125
+            stamp = int((old_time + ix * .125) * 1_000_000)
+            self.live.note_clock(self.boot, stamp)
+            self.pose.samples.append(sample.copy())
+            self.live.offer(self.boot, self.stream, stamp, b'x')
+            self.wait_frame(stamp)
+        self.assertIsNone(self.store.board())
+
     def test_frame_http_auth_and_receipt_expiry(self):
         server = HubServer(('127.0.0.1', 0), QuietHandler)
         board, family = '1234567890abcdefa', '1234567890abcdefb'

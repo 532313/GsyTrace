@@ -15,6 +15,15 @@ from care_sequence import FallSequence
 
 MAX_JPEG = 512 * 1024
 MAX_AGE_MS = 1500
+HEARTBEAT_TIMEOUT_S = 15
+CLOCK_WINDOW_S = 60
+
+
+def elapsed_time():
+    # On the Linux Hub this also advances across suspend, so late frames expire.
+    if hasattr(time, 'CLOCK_BOOTTIME'):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    return time.monotonic()
 
 
 class PosePipe:
@@ -60,16 +69,19 @@ class Frame:
 
 
 class ContinuousCare:
-    def __init__(self, store, infer, timeout=20, *, monotonic=time.monotonic):
+    def __init__(self, store, infer, timeout=20, *, monotonic=elapsed_time):
         self.store, self.infer, self.timeout = store, infer, timeout
         self.monotonic = monotonic
         self.condition = threading.Condition()
         self.anchor = self.stream = self.latest = None
         self.retired = deque(maxlen=16)
+        self.retired_boots = deque(maxlen=8)
+        self.clock_samples = deque(maxlen=16)
         self.last_us = 0
         self.last_ok = None
         self.closed = False
         self.stats = dict(accepted=0, processed=0, dropped=0, failures=0,
+                          rejected_anchor=0, rejected_future=0, rejected_stale=0, rejected_order=0,
                           last_frame_us=None, last_stream_id=None, last_source=None, last_captured_ms=None, last_received_ms=None, last_inferred_ms=None,
                           last_event=None)
         self.thread = threading.Thread(target=self.run, name='care-pose', daemon=True)
@@ -81,23 +93,39 @@ class ContinuousCare:
 
     def note_clock(self, boot, us):
         with self.condition:
+            if boot in self.retired_boots:
+                return
+            now = self.monotonic()
             if self.anchor is not None:
-                old_boot, old_us = self.anchor[:2]
+                old_boot, old_us, seen = self.anchor
                 if old_boot == boot and us <= old_us:
                     return
+                if old_boot != boot or now - seen > HEARTBEAT_TIMEOUT_S:
+                    self.clock_samples.clear()
                 if old_boot != boot:
+                    self.retired_boots.append(old_boot)
                     self.stream = self.latest = self.last_ok = None
                     self.retired.clear()
                     self.last_us = 0
-            self.anchor = (boot, us, self.monotonic())
+            self.anchor = (boot, us, now)
+            # Arrival minus sender time contains both clock offset and one-way
+            # network delay. A delayed GET must not move newer captures forward.
+            self.clock_samples.append((now, round(now * 1_000_000) - us))
 
     def offer(self, boot, stream, us, jpeg, source=None):
         with self.condition:
             now = self.monotonic()
-            if self.anchor is None or boot != self.anchor[0] or now - self.anchor[2] > 15:
+            if self.anchor is None or boot != self.anchor[0] or now - self.anchor[2] > HEARTBEAT_TIMEOUT_S:
+                self.stats['rejected_anchor'] += 1
                 raise CareError(409, '等待采集板校时。')
-            age_ms = (now - self.anchor[2]) * 1000 - (us - self.anchor[1]) / 1000
-            if not -250 <= age_ms <= MAX_AGE_MS or us // 1000 <= self.last_us // 1000 or stream in self.retired:
+            # A finite window lets the two oscillators drift independently.
+            offset = min(offset for seen, offset in self.clock_samples if now - seen <= CLOCK_WINDOW_S)
+            age_ms = (round(now * 1_000_000) - us - offset) / 1000
+            if age_ms < -250 or age_ms > MAX_AGE_MS:
+                self.stats['rejected_future' if age_ms < -250 else 'rejected_stale'] += 1
+                raise CareError(409, '画面时间超出有效范围。')
+            if us // 1000 <= self.last_us // 1000 or stream in self.retired:
+                self.stats['rejected_order'] += 1
                 raise CareError(409, '画面已过期或重复。')
             if self.stream is not None and self.stream != stream:
                 self.retired.append(self.stream)
@@ -120,7 +148,7 @@ class ContinuousCare:
 
     def run(self):
         sequence = FallSequence()
-        identity = None
+        identity = previous_arrival = None
         try:
             while True:
                 with self.condition:
@@ -139,9 +167,11 @@ class ContinuousCare:
                             self.stats['dropped'] += 1
                             identity = None
                             continue
-                        if identity != current:
+                        if (identity != current or previous_arrival is None or
+                                frame.received_at - previous_arrival > HEARTBEAT_TIMEOUT_S):
                             sequence = FallSequence()
                             identity = current
+                        previous_arrival = frame.received_at
                         result['t_ms'] = frame.us // 1000
                         sequence.observe(result)
                         inferred = int(self.store.clock() * 1000)

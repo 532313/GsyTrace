@@ -18,7 +18,7 @@ journalctl -u gsytrace@playback.service -n 20 --no-pager
 
 ## 安装与复测
 
-用项目原有 `m7/build`、`install-release` 和各板的 `use-release` 构建并激活课程发布包。连续模式只在内存中保留供推理的 JPEG，在 Hub 的 `care.db` 保存事件及操作时间。RV1106 每五秒向 Hub 对齐开机 ID 和单调时钟。
+用项目原有 `m7/build`、`install-release` 和各板的 `use-release` 构建并激活课程发布包。连续模式只在内存中保留供推理的 JPEG，在 Hub 的 `care.db` 保存事件及操作时间。RV1106 每五秒向 Hub 发送开机 ID 和单调时钟。Hub 从最近一分钟的心跳估算时钟偏移，避免某次 Wi-Fi 延迟让新画面被误拒。`/api/care/stream` 可查看因缺少有效校时、时间超前、过期或顺序错误而被拒的帧数。
 
 - RK3576 的 `/etc/gsytrace/care-hub.env` 需要设置 `GSY_CARE_DB=/var/lib/gsytrace/care.db` 和互不相同的 `GSY_CARE_BOARD_TOKEN`、`GSY_CARE_FAMILY_TOKEN`。每个码分别生成至少 16 个随机 URL 安全字符，配置文件权限设为 0600。
 - RV1106 的 `/etc/gsytrace/care-board.env` 设置 `GSY_CARE_HUB_URL=http://<Hub>:18878` 和 `GSY_CARE_BOARD_TOKEN_FILE=/etc/gsytrace/care-board.token`。将板端配对码单独写入权限 0600 的文件。在同一个 env 文件中设置 `GSY_CARE_CONTINUOUS=1`。
