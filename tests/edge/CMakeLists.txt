@@ -1,0 +1,11 @@
+add_executable(video-queue-test video_queue_test.c ../../edge/capture/video_queue.c)
+target_include_directories(video-queue-test PRIVATE ../../edge/capture)
+target_compile_features(video-queue-test PRIVATE c_std_11)
+target_link_libraries(video-queue-test PRIVATE Threads::Threads)
+add_test(NAME video-queue COMMAND video-queue-test)
+
+add_executable(care-history-test care_history_test.c ../../edge/care/care_history.c)
+target_include_directories(care-history-test PRIVATE ../../edge/care)
+target_compile_features(care-history-test PRIVATE c_std_11)
+target_link_libraries(care-history-test PRIVATE Threads::Threads)
+add_test(NAME care-history COMMAND care-history-test)

@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+set -euo pipefail
+src=$(git rev-parse --show-toplevel)
+cd "$src"
+[[ -z $(git status --porcelain --untracked-files=all) ]] || { echo "a clean checkout is required" >&2; exit 2; }
+out=$(realpath -m "${1:?supply an empty output directory outside the checkout}")
+case "$out/" in "$src/"*) echo "output must be outside checkout" >&2; exit 2;; esac
+mkdir -p "$out"
+[[ -z $(ls -A "$out") ]] || { echo "output directory is not empty" >&2; exit 2; }
+id=$(git rev-parse HEAD)
+version=$(cat VERSION)
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]
+export SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
+export LC_ALL=C TZ=UTC
+sdk=${GSY_SDK_ROOT:-/home/guan/luckfox-pico}
+lv=${GSY_LVGL_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/gsytrace/lvgl}
+staging="$sdk/sysdrv/source/buildroot/buildroot-2023.02.6/output/staging"
+tc="$sdk/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf/bin/arm-rockchip830-linux-uclibcgnueabihf"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+{
+    echo "commit=$id release=$version clean=yes"
+    git -C "$sdk" rev-parse HEAD
+    git -C "$lv" rev-parse HEAD
+    "$tc-gcc" --version | head -1
+    cmake --version | head -1
+    sha256sum "$tc-gcc" "$tc-g++" "$tc-strip" "$sdk"/output/out/media_out/lib/{librockit,librockchip_mpp,librkaiq}.so
+    grep '^#define BOOST_VERSION ' "$staging/usr/include/boost/version.hpp"
+    sha256sum "$staging/usr/include/boost/asio.hpp" "$staging/usr/include/websocketpp/client.hpp"
+} | tee "$out/build-inputs.log"
+opts=(-DCMAKE_TOOLCHAIN_FILE="$src/cmake/rv1106-toolchain.cmake" -DCMAKE_C_COMPILER="$tc-gcc" -DCMAKE_CXX_COMPILER="$tc-g++" -DCMAKE_ASM_COMPILER="$tc-gcc" -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$work/bin" -DGSY_SDK_ROOT="$sdk" -DGSY_LVGL_ROOT="$lv")
+maps="-ffile-prefix-map=$src=/src -ffile-prefix-map=$work=/build"
+opts+=("-DCMAKE_C_FLAGS=$maps" "-DCMAKE_CXX_FLAGS=$maps")
+programs=(gsy-recorder gsy-recorder-ctl gsy-panel care-stream gsy-sync gsy-originals gsy-catalog gsy-player)
+cmake -S . -B "$work/edge" "${opts[@]}" -DGSY_RELEASE_ID="$version+$id"
+cmake --build "$work/edge" -j"${JOBS:-6}" --target "${programs[@]}"
+wheel=deploy/rk3576/vendor/websockets-13.1-py3-none-any.whl
+echo "a9a396a6ad26130cdae92ae10c36af09d9bfe6cafe69670fd3b6da9b07b4044f  $wheel" | sha256sum -c -
+for role in rv1106 rk3576; do
+    dir="$work/$role/$version"
+    mkdir -p "$dir"
+    echo "$role" > "$dir/ROLE"
+    printf '%s %s\n' "$version" "$id" > "$dir/RELEASE"
+    install -m755 deploy/use-release "$dir/"
+    if [[ $role == rv1106 ]]; then
+        mkdir "$dir/bin"
+        for n in "${programs[@]}"; do
+            install "$work/bin/$n" "$dir/bin/"
+        done
+        "$tc-strip" --strip-unneeded "$dir"/bin/*
+        for elf in "$dir"/bin/*; do
+            file "$elf" | tee -a "$out/elf.log"
+            "$tc-readelf" -l "$elf" | grep -F /lib/ld-uClibc.so.0 >/dev/null
+            "$tc-readelf" -d "$elf" | grep NEEDED >>"$out/elf.log"
+        done
+        install -m755 deploy/rv1106/rv-app deploy/rv1106/S98gsycare "$dir/"
+        install -m755 deploy/rv1106/care-watch "$dir/bin/"
+        cp edge/ui/font-LICENSE "$dir/"
+    else
+        git archive "$id" hub | tar -x -C "$dir"
+        python3 -m zipfile -e "$wheel" "$dir/vendor"
+        PYTHONPYCACHEPREFIX="$work/pycache" python3 -m compileall -q "$dir"
+        install -m755 deploy/rk3576/{hub-start,session-tools,install-caption-runtime,install-asr-runtime,install-care-pose,install-care-qwen} "$dir/"
+        cp deploy/rk3576/{gsytrace@.service,gsytrace-playback-caption.conf,gsytrace-care-detector.conf,hub-check.py} "$dir/"
+    fi
+    (cd "$dir"; find . -type f ! -name FILES.sha256 -print0 | sort -z | xargs -0 sha256sum >FILES.sha256)
+    tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' -C "$work/$role" -cf - "$version" | gzip -n >"$out/gsytrace-$role-$version.tar.gz"
+done
+(cd "$out"; sha256sum *.tar.gz >SHA256SUMS)
