@@ -4,7 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from care_semantics import Label, classify
+from care_semantics import FALL_CONDITION, Label, classify
 
 
 class SemanticContractTests(unittest.TestCase):
@@ -35,7 +35,7 @@ class SemanticContractTests(unittest.TestCase):
                 def confirm(system, observation):
                     self.assertIn('输出1', system)
                     if label is Label.FALL:
-                        self.assertIn('突然倒在地上', observation)
+                        self.assertIn(FALL_CONDITION, observation)
                         self.assertIn('记录：合成标注', observation)
                     else:
                         self.assertIn('空无一人', system)
@@ -46,3 +46,23 @@ class SemanticContractTests(unittest.TestCase):
                 for reply in ('0', 'FALL', 'EMPTY', '1 because…', 1, None):
                     decline = lambda *_: reply
                     self.assertIs(classify('合成标注', decline, expected=label), Label.UNKNOWN)
+
+    def test_fall_condition_checks_near_ground_evidence_independently_of_recovery(self):
+        caption = '一人站立时突然失去平衡，迅速摔到地面附近。'
+
+        def accept(_system, observation):
+            condition, _, record = observation.partition('记录：')
+            self.assertIn('失去平衡', condition)
+            self.assertIn('地面附近', condition)
+            self.assertNotIn('持续没有起来', condition)
+            self.assertTrue(record.startswith(caption))
+            return '1'
+
+        self.assertIs(classify(caption, accept, expected=Label.FALL), Label.FALL)
+
+        def decline(_system, observation):
+            self.assertIn('记录：一人已经躺在地面附近，之前的动作不可见。', observation)
+            return '0'
+
+        static = '一人已经躺在地面附近，之前的动作不可见。'
+        self.assertIs(classify(static, decline, expected=Label.FALL), Label.UNKNOWN)

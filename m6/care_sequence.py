@@ -3,6 +3,12 @@ import math
 from dataclasses import dataclass
 
 
+STANCE_MS = 250
+MAX_DESCENT_MS = 1100
+CONFIRM_MS = 400
+CONFIRM_FRAMES = 3
+
+
 @dataclass
 class Body:
     hip_x: float
@@ -12,8 +18,30 @@ class Body:
     standing: bool
     floor_y: float
 
+    @property
+    def torso_length(self):
+        return math.hypot(self.hip_x - self.shoulder_x, self.hip_y - self.shoulder_y)
 
-def subject(people):
+    @property
+    def height(self):
+        return self.floor_y - self.shoulder_y
+
+
+def weak_duplicate(primary, other, aspect):
+    """Ignore a weaker proposal only when its reliable head and shoulders agree."""
+    if other['score'] >= .45 or primary['score'] - other['score'] < .18:
+        return False
+    a, b = primary['keypoints'], other['keypoints']
+
+    def agrees(index):
+        x, y, score = a[index]
+        u, v, other_score = b[index]
+        return min(score, other_score) >= .45 and math.hypot((x-u)*aspect, y-v) <= .035
+
+    return agrees(5) and agrees(6) and sum(agrees(i) for i in range(5)) >= 3
+
+
+def subject(people, aspect=1):
     """Reject a second plausible person; the runner also emits weak proposals."""
     plausible = []
     for person in people:
@@ -27,8 +55,11 @@ def subject(people):
             plausible.append(person)
     if len(people) == 1:
         return people[0]  # a brief low-confidence observation may be followed by recovery
-    if len(plausible) == 1 and plausible[0]['score'] >= .50:
-        return plausible[0]
+    if plausible:
+        strongest = max(plausible, key=lambda person: person['score'])
+        if strongest['score'] >= .50 and all(
+                person is strongest or weak_duplicate(strongest, person, aspect) for person in plausible):
+            return strongest
     return None
 
 
@@ -54,19 +85,54 @@ def body(frame, person):
     return Body(hx, hy, sx, sy, standing, ay)
 
 
+def collapse_shape(item, upright):
+    """Use both ends of the torso and allow rotation or foreshortening in the image."""
+    height = upright.height
+    shoulder_drop = (item.shoulder_y - upright.shoulder_y) / height
+    hip_drop = (item.hip_y - upright.hip_y) / height
+    center = ((item.shoulder_y + item.hip_y) / 2 - upright.shoulder_y) / height
+    dx, dy = abs(item.hip_x - item.shoulder_x), abs(item.hip_y - item.shoulder_y)
+    if (shoulder_drop >= .34 and hip_drop >= .20 and center >= .61
+            and dx >= max(.12 * height, .93 * dy)):
+        return 'rapid_drop_and_body_rotation'
+    if (shoulder_drop >= .49 and hip_drop >= .27 and center >= .65
+            and item.torso_length <= .75 * upright.torso_length):
+        return 'rapid_drop_and_torso_foreshortening'
+    return None
+
+
 class FallSequence:
-    """Require an observed standing subject, a quick drop and sustained low torso."""
+    """Confirm a rapid change from stable standing across several near-ground observations."""
     def __init__(self):
         self.last_t = None
         self.frames = self.usable = self.non_single = self.standing_frames = 0
-        self.confirmed = None
+        self.confirmed = self.confirmation_reason = None
         self.ever_low = self.lost_track = self.interrupted_low = False
         self.reset_track()
 
     def reset_track(self):
         self.previous = self.reference = self.standing_since = self.low_since = None
+        self.low_frames = 0
         self.weak = False
         self.recovery_until = None
+
+    def observe_standing(self, t, item):
+        if not item.standing:
+            self.standing_since = None
+            return
+        if self.standing_since is not None:
+            anchor = self.standing_since[1]
+            # An apparent upright silhouette can move down as it gets shorter.
+            # During that motion keep the earlier stable reference for comparison.
+            if (abs(item.shoulder_y - anchor.shoulder_y) > .08 * anchor.height
+                    or abs(item.hip_y - anchor.hip_y) > .07 * anchor.height):
+                self.standing_since = None
+        if self.standing_since is None:
+            self.standing_since = (t, item)
+        if t - self.standing_since[0] >= STANCE_MS:
+            self.reference = (t, item)
+            self.standing_frames += 1
+            self.standing_since = (t - STANCE_MS, item)
 
     def observe(self, frame, offset=0):
         if frame['width'] <= 0 or frame['height'] <= 0 or not math.isfinite(frame['t_ms']) or frame['t_ms'] < 0:
@@ -79,7 +145,7 @@ class FallSequence:
             self.reset_track()
         self.last_t = t
         self.frames += 1
-        person = subject(frame['people'])
+        person = subject(frame['people'], frame['width'] / frame['height'])
         item = body(frame, person) if person is not None else None
         if item is None:
             if (person is not None and self.reference is not None and self.previous is not None
@@ -107,6 +173,7 @@ class FallSequence:
                 if continuous:
                     if self.low_since is not None:
                         self.low_since = t
+                        self.low_frames = 0
                     self.recovery_until = t + 250
             else:
                 continuous = travel <= height * (.36 + 1.6 * dt)
@@ -115,33 +182,27 @@ class FallSequence:
                 self.reset_track()
         self.weak = False
         self.previous = (t, item)
-        if item.standing:
-            if self.standing_since is None:
-                self.standing_since = t
-            if t - self.standing_since >= 250:
-                self.reference = (t, item)
-                self.standing_frames += 1
-            self.low_since = None
-            return
-        self.standing_since = None
-        if self.reference is None:
-            return
-        stood_at, upright = self.reference
-        height = upright.floor_y - upright.shoulder_y
-        horizontal = abs(item.hip_x - item.shoulder_x) > 1.35 * abs(item.hip_y - item.shoulder_y)
-        low = (horizontal and item.hip_y - upright.hip_y > .24 * height
-               and item.hip_y >= upright.floor_y - .25 * height)
-        if not low:
-            self.low_since = None
-        elif self.low_since is None and t - stood_at <= 1500:
-            self.low_since = t
-            self.ever_low = True
-        elif self.low_since is not None and t - self.low_since >= 1250 and self.confirmed is None:
-            self.confirmed = t
+        if self.reference is not None:
+            stood_at, upright = self.reference
+            if self.low_since is not None or t - stood_at <= MAX_DESCENT_MS:
+                reason = collapse_shape(item, upright)
+                if reason is not None:
+                    self.standing_since = None
+                    if self.low_since is None:
+                        self.low_since = t
+                        self.ever_low = True
+                    self.low_frames += 1
+                    if (self.confirmed is None and self.low_frames >= CONFIRM_FRAMES
+                            and t - self.low_since >= CONFIRM_MS):
+                        self.confirmed, self.confirmation_reason = t, reason
+                    return
+        self.low_since = None
+        self.low_frames = 0
+        self.observe_standing(t, item)
 
     def result(self):
         if self.confirmed is not None:
-            decision, reason = 'fall', 'rapid_hip_drop_and_sustained_low_torso'
+            decision, reason = 'fall', self.confirmation_reason
         elif self.usable == 0 or self.non_single > self.frames / 2:
             decision, reason = 'unknown', 'insufficient_single_person_keypoints'
         elif self.standing_frames == 0:

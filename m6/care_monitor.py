@@ -29,6 +29,7 @@ class FallCandidate:
     last_upright_us: Optional[int] = None
     source: Optional[str] = None
     received_at: float = 0
+    evidence_reason: Optional[str] = None
 
 
 class CareMonitor:
@@ -135,6 +136,7 @@ class CareMonitor:
     def evaluate_fall(self, task):
         epoch, candidate = task
         if self.classify(candidate.annotation, Label.FALL) is not Label.FALL:
+            print('CARE_FALL_SEMANTIC_REJECTED', candidate.source, candidate.frame_us, flush=True)
             return
         with self.condition:
             if self.closed or epoch != self.stream_epoch:

@@ -50,11 +50,12 @@ def decision(frames):
 
 
 class SequenceTests(unittest.TestCase):
-    def test_fall_requires_descent_and_hold(self):
+    def test_fall_requires_descent_and_several_reliable_observations(self):
         result = decision(movement(DOWN))
         self.assertEqual(result['decision'], 'fall')
-        self.assertGreaterEqual(result['at_ms'], 2200)
-        self.assertEqual(decision(movement(DOWN, hold=250))['reason'], 'low_posture_not_sustained')
+        self.assertGreater(result['at_ms'], 1250)
+        self.assertLess(result['at_ms'], 1750)
+        self.assertEqual(decision(movement(DOWN, hold=125))['reason'], 'low_posture_not_sustained')
 
     def test_daily_movements(self):
         for position, duration in [(SIT, 500), (BEND, 500), (UP, 500), (DOWN, 5000)]:
@@ -100,12 +101,12 @@ class SequenceTests(unittest.TestCase):
 
     def test_weak_interval_does_not_count_toward_ground_hold(self):
         frames = movement(DOWN, hold=3500)
-        frames[14]['people'][0]['keypoints'][5][2] = .21  # 1750 ms
-        recovery_ms = frames[15]['t_ms']
-        self.assertEqual(decision(frames[:22])['decision'], 'unknown')
+        frames[10]['people'][0]['keypoints'][5][2] = .21  # 1250 ms; before confirmation
+        recovery_ms = frames[11]['t_ms']
+        self.assertEqual(decision(frames[:14])['decision'], 'unknown')
         result = decision(frames)
         self.assertEqual(result['decision'], 'fall')
-        self.assertGreaterEqual(result['at_ms'], recovery_ms + 1250)
+        self.assertGreaterEqual(result['at_ms'], recovery_ms + 400)
 
     def test_only_unsupported_noise_can_be_discarded_as_a_second_candidate(self):
         frames = movement(DOWN)

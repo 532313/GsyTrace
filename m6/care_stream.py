@@ -105,7 +105,7 @@ class ContinuousCare:
         self.stats = dict(accepted=0, processed=0, dropped=0, failures=0,
                           rejected_anchor=0, rejected_future=0, rejected_stale=0, rejected_order=0,
                           last_frame_us=None, last_stream_id=None, last_source=None, last_captured_ms=None, last_received_ms=None, last_inferred_ms=None,
-                          last_event=None)
+                          fall_candidates=0, last_fall_candidate=None, last_event=None)
         self.monitor = (CareMonitor(store, generate, self.confirm_fall, presence=presence, clock=monotonic)
                         if generate is not None else None)
         self.thread = threading.Thread(target=self.run, name='care-pose', daemon=True)
@@ -206,6 +206,7 @@ class ContinuousCare:
                           frame_us=candidate.frame_us, source=candidate.source, low_since_us=candidate.low_since_us,
                           last_upright_us=candidate.last_upright_us, captured_ms=candidate.captured_ms,
                           received_ms=candidate.received_ms, inferred_ms=candidate.inferred_ms,
+                          evidence_reason=candidate.evidence_reason,
                           created_ms=event['created_ms'], deadline_ms=event['deadline_ms'])
             self.stats['last_event'] = record
             print('CARE_LIVE_EVENT', json.dumps(record), flush=True)
@@ -252,11 +253,16 @@ class ContinuousCare:
                                           last_inferred_ms=inferred)
                         candidate = None
                         if sequence.confirmed is not None:
-                            annotation = '一人从站姿迅速倒地，倒地后一直保持低位。'
+                            annotation = '一人站立时突然失去平衡，迅速摔到地面附近。'
                             candidate = FallCandidate(frame.boot, frame.stream, frame.us, annotation,
                                 captured_ms=frame.captured_ms, received_ms=frame.received_ms, inferred_ms=inferred,
                                 low_since_us=sequence.low_since * 1000, last_upright_us=sequence.reference[0] * 1000,
-                                source=frame.source, received_at=frame.received_at)
+                                source=frame.source, received_at=frame.received_at,
+                                evidence_reason=sequence.confirmation_reason)
+                            self.stats['fall_candidates'] += 1
+                            motion = dict(frame_us=frame.us, source=frame.source, reason=sequence.confirmation_reason)
+                            self.stats['last_fall_candidate'] = motion
+                            print('CARE_FALL_CANDIDATE', json.dumps(motion), flush=True)
                             # Fresh standing evidence is required for the next fall.
                             sequence = FallSequence()
                         if self.monitor is not None:

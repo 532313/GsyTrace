@@ -92,8 +92,9 @@ class StreamTests(unittest.TestCase):
         self.push([frame(0, DOWN)] * 13, source='camera')
         self.assertEqual(self.live.board_status()['monitor_status'], 'present')
         samples = movement(DOWN)
-        self.push(samples[:12], source='camera')
+        self.push(samples[:10], source='camera')
         self.assertEqual(self.live.board_status()['monitor_status'], 'low')
+        self.assertIsNone(self.store.board())
         weak = frame(0, DOWN)
         weak['people'][0]['keypoints'][5][2] = .21
         self.push([weak], source='camera')
@@ -171,7 +172,9 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(self.store.board()['state'], 'pending')
         self.assertEqual(first['stream_id'], self.stream)
         self.assertEqual(first['deadline_ms'] - first['created_ms'], 20_000)
-        self.assertGreaterEqual(first['frame_us'] - first['low_since_us'], 1250000)
+        self.assertGreaterEqual(first['frame_us'] - first['low_since_us'], 400_000)
+        self.assertLessEqual(first['frame_us'] - first['low_since_us'], 500_000)
+        self.assertEqual(self.live.status()['fall_candidates'], 1)
         self.store.action(first['id'], 'cancel')
         self.push([frame(0, DOWN) for _ in range(24)])
         self.assertEqual(self.live.status()['last_event']['id'], first['id'])
@@ -180,16 +183,17 @@ class StreamTests(unittest.TestCase):
 
     def test_no_splice_across_source_or_missing_interval(self):
         samples = movement(DOWN)
-        self.push(samples[:12])
+        self.push(samples[:10])
+        self.assertIsNone(self.store.board())
         old = self.stream
         self.stream = str(uuid4())
-        self.push(samples[12:])
+        self.push(samples[10:])
         self.assertIsNone(self.store.board())
         with self.assertRaises(CareError):
             self.offer(stream=old)
-        self.push(samples[:12])
+        self.push(samples[:10])
         self.t += 1.5
-        self.push(samples[12:])
+        self.push(samples[10:])
         self.assertIsNone(self.store.board())
 
     def test_anchor_and_latest_only(self):
@@ -261,10 +265,11 @@ class StreamTests(unittest.TestCase):
 
     def test_host_and_board_sleep_do_not_splice_short_source_interval(self):
         samples = movement(DOWN)
-        self.push(samples[:12])
+        self.push(samples[:10])
+        self.assertIsNone(self.store.board())
         old_time = self.t
         self.t += 17
-        for ix, sample in enumerate(samples[12:], start=1):
+        for ix, sample in enumerate(samples[10:], start=1):
             self.t += .125
             stamp = int((old_time + ix * .125) * 1_000_000)
             self.live.note_clock(self.boot, stamp)
