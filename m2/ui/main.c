@@ -1,6 +1,7 @@
 #include "platform.h"
 #include "care_client.h"
 #include "care_panel.h"
+#include "preview_receiver.h"
 #include "recorder_client.h"
 #include "lvgl.h"
 
@@ -24,6 +25,13 @@ static bool continuous;
 static bool pause_write_error;
 static lv_obj_t *pause_label;
 static const char pause_file[] = "/etc/gsytrace/care-paused";
+static struct care_preview *preview;
+static lv_obj_t *preview_canvas;
+static lv_obj_t *preview_message;
+static lv_obj_t *detection_label;
+static _Alignas(64) uint16_t preview_pixels[CARE_PREVIEW_WIDTH * CARE_PREVIEW_HEIGHT];
+static uint64_t preview_cursor_us;
+static bool preview_available;
 
 static void update_label(lv_obj_t *label, const char *text)
 {
@@ -38,6 +46,43 @@ static void set_button_enabled(lv_obj_t *button, bool enabled)
         lv_obj_remove_state(button, LV_STATE_DISABLED);
     else if (!enabled && !disabled)
         lv_obj_add_state(button, LV_STATE_DISABLED);
+}
+
+static void show_object(lv_obj_t *object, bool visible)
+{
+    bool hidden = lv_obj_has_flag(object, LV_OBJ_FLAG_HIDDEN);
+    if (visible && hidden)
+        lv_obj_remove_flag(object, LV_OBJ_FLAG_HIDDEN);
+    else if (!visible && !hidden)
+        lv_obj_add_flag(object, LV_OBJ_FLAG_HIDDEN);
+}
+
+static const char *detection_text(enum care_monitor_status status)
+{
+    switch (status) {
+    case CARE_MONITOR_PRESENT: return "画面有人";
+    case CARE_MONITOR_EMPTY: return "未检测到人";
+    case CARE_MONITOR_UNKNOWN: return "画面不可判定";
+    case CARE_MONITOR_STANDING: return "已识别站姿";
+    case CARE_MONITOR_LOW: return "正在确认低位";
+    case CARE_MONITOR_VERIFYING: return "正在核对";
+    default: return "";
+    }
+}
+
+static void refresh_preview(bool paused)
+{
+    enum care_preview_state update = care_preview_poll(preview, preview_pixels,
+        sizeof(preview_pixels) / sizeof(preview_pixels[0]), &preview_cursor_us);
+    if (paused || update == CARE_PREVIEW_OFFLINE)
+        preview_available = false;
+    else if (update == CARE_PREVIEW_UPDATED)
+        preview_available = true;
+
+    show_object(preview_canvas, preview_available);
+    show_object(preview_message, !paused && !preview_available);
+    if (preview_available && update == CARE_PREVIEW_UPDATED)
+        lv_obj_invalidate(preview_canvas);
 }
 
 static void refresh(lv_timer_t *timer)
@@ -55,7 +100,12 @@ static void refresh(lv_timer_t *timer)
             message = "检测已暂停";
         else if (state.online && state.monitor_online)
             message = "持续检测中";
+        refresh_preview(paused);
+        const char *detail = "";
+        if (!paused && state.online && state.monitor_online && !pause_write_error)
+            detail = detection_text(state.monitor_status);
         update_label(state_label, message);
+        update_label(detection_label, detail);
         update_label(pause_label, paused ? "恢复检测" : "暂停检测");
         return;
     }
@@ -136,6 +186,32 @@ static lv_obj_t *make_button(lv_obj_t *screen, const char *text,
     return button;
 }
 
+static void create_preview(lv_obj_t *screen)
+{
+    preview_canvas = lv_canvas_create(screen);
+    lv_canvas_set_buffer(preview_canvas, preview_pixels, CARE_PREVIEW_WIDTH, CARE_PREVIEW_HEIGHT,
+                         LV_COLOR_FORMAT_RGB565);
+    lv_obj_align(preview_canvas, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_add_flag(preview_canvas, LV_OBJ_FLAG_HIDDEN);
+
+    preview_message = lv_label_create(screen);
+    lv_obj_set_style_text_font(preview_message, &gsy_care_font, 0);
+    lv_label_set_text(preview_message, "等待画面");
+    lv_obj_align(preview_message, LV_ALIGN_TOP_MID, 0, 76);
+
+    lv_obj_align(state_label, LV_ALIGN_BOTTOM_LEFT, 10, -29);
+    detection_label = lv_label_create(screen);
+    lv_obj_set_style_text_font(detection_label, &gsy_care_font, 0);
+    lv_obj_set_style_text_color(detection_label, lv_color_hex(0xbdd1df), 0);
+    lv_obj_align(detection_label, LV_ALIGN_BOTTOM_LEFT, 10, -3);
+    lv_obj_t *toggle = make_button(screen, "", 0, 0x217360, toggle_monitor);
+    lv_obj_set_size(toggle, 106, 46);
+    lv_obj_align(toggle, LV_ALIGN_BOTTOM_RIGHT, -8, -7);
+    set_button_enabled(toggle, true);
+    pause_label = lv_obj_get_child(toggle, 0);
+    lv_obj_set_style_text_font(pause_label, &gsy_care_font, 0);
+}
+
 static void create_screen(void)
 {
     lv_obj_t *screen = lv_screen_active();
@@ -148,10 +224,7 @@ static void create_screen(void)
     lv_obj_set_style_text_color(state_label, lv_color_white(), 0);
     lv_obj_align(state_label, LV_ALIGN_TOP_MID, 0, 24);
     if (continuous) {
-        lv_obj_t *toggle = make_button(screen, "", 0, 0x217360, toggle_monitor);
-        set_button_enabled(toggle, true);
-        pause_label = lv_obj_get_child(toggle, 0);
-        lv_obj_set_style_text_font(pause_label, &gsy_care_font, 0);
+        create_preview(screen);
         return;
     }
 
@@ -198,6 +271,11 @@ int main(int argc, char **argv)
         ui_platform_close();
         return 1;
     }
+    if (continuous) {
+        preview = care_preview_open();
+        if (!preview)
+            perror("care preview startup");
+    }
     create_screen();
     if (care > 0)
         care_panel_create(lv_screen_active());
@@ -209,6 +287,7 @@ int main(int argc, char **argv)
     }
     if (!continuous)
         ui_recorder_deinit();
+    care_preview_close(preview);
     care_client_stop();
     ui_platform_close();
     return timer ? 0 : 1;

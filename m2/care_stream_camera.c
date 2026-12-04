@@ -1,4 +1,5 @@
 #include "care_stream.h"
+#include "care_preview.h"
 #include "care_record.h"
 #include "video_input.h"
 #include "rk_mpi_mb.h"
@@ -17,6 +18,7 @@ int care_camera(struct care_record *record)
     struct video_input *input = video_input_open(WIDTH, HEIGHT);
     if (!input)
         return 1;
+    struct care_preview_sender preview = care_preview_sender_open();
     bool encoded = false, receiving = false, bound = false;
     int result = 1;
     MPP_CHN_S vi = {RK_ID_VI, 0, 0}, venc = {RK_ID_VENC, 0, 0};
@@ -69,8 +71,10 @@ int care_camera(struct care_record *record)
             queued = -1;
         } else if (pts >= next_slot) {
             queued = care_queue_jpeg(jpeg, pack.u32Len, pts);
-            if (queued == 0)
+            if (queued == 0) {
                 care_record_frame(record, jpeg, pack.u32Len, pts);
+                care_preview_send(&preview, jpeg, pack.u32Len, pts);
+            }
             if (!next_slot)
                 next_slot = pts;
             /* Keep the time grid when the encoder emits more than eight frames per second. */
@@ -85,6 +89,7 @@ int care_camera(struct care_record *record)
     }
     result = 0;
 done:
+    care_preview_sender_close(&preview);
     if (bound)
         RK_MPI_SYS_UnBind(&vi, &venc);
     if (receiving)

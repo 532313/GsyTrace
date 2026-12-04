@@ -61,6 +61,26 @@ static const char *text_field(struct json_object *object, const char *name)
     return json_object_get_string(field);
 }
 
+static enum care_monitor_status parse_monitor_status(struct json_object *root)
+{
+    static const struct {
+        const char *value;
+        enum care_monitor_status status;
+    } states[] = {
+        {"present", CARE_MONITOR_PRESENT},
+        {"empty", CARE_MONITOR_EMPTY},
+        {"unknown", CARE_MONITOR_UNKNOWN},
+        {"standing", CARE_MONITOR_STANDING},
+        {"low", CARE_MONITOR_LOW},
+        {"verifying", CARE_MONITOR_VERIFYING},
+    };
+    const char *value = text_field(root, "monitor_status");
+    for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); ++i)
+        if (strcmp(value, states[i].value) == 0)
+            return states[i].status;
+    return CARE_MONITOR_NONE;
+}
+
 static bool parse_event(struct json_object *root, struct care_status *status)
 {
     struct json_object *event;
@@ -70,6 +90,8 @@ static bool parse_event(struct json_object *root, struct care_status *status)
     if (json_object_object_get_ex(root, "monitor_online", &monitor) &&
         json_object_is_type(monitor, json_type_boolean))
         status->monitor_online = json_object_get_boolean(monitor);
+    if (status->monitor_online)
+        status->monitor_status = parse_monitor_status(root);
     if (!event)
         return true;
 
@@ -157,6 +179,8 @@ static void *run(void *unused)
         } else {
             queued = false;
             latest.online = false;
+            latest.monitor_online = false;
+            latest.monitor_status = CARE_MONITOR_NONE;
             latest.sending = false;
         }
 

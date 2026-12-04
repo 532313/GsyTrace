@@ -6,6 +6,7 @@ if(TARGET m2-ui)
     "${CMAKE_CURRENT_LIST_DIR}/care_font.c"
     "${CMAKE_CURRENT_LIST_DIR}/care_panel.c"
     "${CMAKE_CURRENT_LIST_DIR}/care_client.c"
+    "${CMAKE_CURRENT_LIST_DIR}/preview_receiver.c"
     "${CMAKE_CURRENT_LIST_DIR}/recorder_client.c"
     "${CMAKE_CURRENT_LIST_DIR}/../control_io.c"
   )

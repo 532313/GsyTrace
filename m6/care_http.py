@@ -220,7 +220,7 @@ class CareAPI:
                         if (event and event['state'] in ('cancelled', 'acknowledged') and
                                 self.store.clock() * 1000 - event['updated_ms'] > 120000):
                             result['event'] = None
-                        result['monitor_online'] = self.live.online()
+                        result.update(self.live.board_status())
                 else:
                     result = {'events': self.store.family()}
             else:

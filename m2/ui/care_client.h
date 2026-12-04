@@ -4,12 +4,22 @@
 #include <stdbool.h>
 
 enum care_state { CARE_NONE, CARE_PENDING, CARE_NOTIFIED, CARE_ACKNOWLEDGED, CARE_CANCELLED };
+enum care_monitor_status {
+    CARE_MONITOR_NONE,
+    CARE_MONITOR_PRESENT,
+    CARE_MONITOR_EMPTY,
+    CARE_MONITOR_UNKNOWN,
+    CARE_MONITOR_STANDING,
+    CARE_MONITOR_LOW,
+    CARE_MONITOR_VERIFYING,
+};
 struct care_status {
     enum care_state state;
     char id[37];
     int remaining_s;
     bool online;
     bool monitor_online;
+    enum care_monitor_status monitor_status;
     bool sending;
     bool test;
 };

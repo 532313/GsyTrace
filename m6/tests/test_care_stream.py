@@ -62,16 +62,87 @@ class StreamTests(unittest.TestCase):
                 self.fail('pose worker did not consume the frame')
             time.sleep(.002)
 
-    def push(self, samples):
+    def push(self, samples, source=None):
         for sample in samples:
             self.pose.samples.append(sample.copy())
-            self.wait_frame(self.offer())
+            self.wait_frame(self.offer(source=source))
 
     def test_presence_is_independent_of_single_person_fall_tracking(self):
         self.assertIs(presence_evidence({'people': [{'score': .8}, {'score': .85}]}), Evidence.PRESENT)
         self.assertIs(presence_evidence({'people': [{'score': .25}], 'usable_scene': True}), Evidence.UNKNOWN)
         self.assertIs(presence_evidence({'people': [], 'usable_scene': False}), Evidence.UNKNOWN)
         self.assertIs(presence_evidence({'people': [], 'usable_scene': True}), Evidence.EMPTY)
+
+    def test_board_observation_uses_current_camera_frames_only(self):
+        valid_empty = dict(width=640, height=360, people=[], usable_scene=True)
+        invalid_scene = dict(valid_empty, usable_scene=False)
+        self.assertEqual(self.live.board_status(), {'monitor_online': False})
+        self.push([valid_empty], source='replay')
+        self.assertEqual(self.live.board_status(), {'monitor_online': True})
+        self.push([valid_empty], source='camera')
+        self.assertEqual(self.live.board_status()['monitor_status'], 'empty')
+        self.push([invalid_scene], source='camera')
+        self.assertEqual(self.live.board_status()['monitor_status'], 'unknown')
+        self.push([frame(0, UP)] * 4, source='camera')
+        self.assertEqual(self.live.board_status()['monitor_status'], 'standing')
+        self.t += 3
+        self.assertEqual(self.live.board_status(), {'monitor_online': False})
+
+    def test_low_status_requires_recent_standing_and_reliable_pose(self):
+        self.push([frame(0, DOWN)] * 13, source='camera')
+        self.assertEqual(self.live.board_status()['monitor_status'], 'present')
+        samples = movement(DOWN)
+        self.push(samples[:12], source='camera')
+        self.assertEqual(self.live.board_status()['monitor_status'], 'low')
+        weak = frame(0, DOWN)
+        weak['people'][0]['keypoints'][5][2] = .21
+        self.push([weak], source='camera')
+        self.assertEqual(self.live.board_status()['monitor_status'], 'present')
+        self.t += .6
+        self.push([frame(0, DOWN)], source='camera')
+        self.assertEqual(self.live.board_status()['monitor_status'], 'present')
+        self.assertIsNone(self.store.board())
+
+    def test_verifying_is_visible_during_semantics_and_clears_on_switch(self):
+        entered = threading.Event()
+        release = threading.Event()
+        def classify(*_):
+            entered.set()
+            release.wait(3)
+            return '1'
+
+        self.live.close()
+        self.live = ContinuousCare(self.store, self.pose, monotonic=lambda: self.t, generate=classify)
+        self.addCleanup(self.live.close)
+        self.addCleanup(release.set)
+        self.live.note_clock(self.boot, int(self.t * 1000000))
+        self.push(movement(DOWN), source='camera')
+        self.assertTrue(entered.wait(2))
+        self.assertEqual(self.live.board_status()['monitor_status'], 'verifying')
+        self.assertIsNone(self.store.board())
+
+        self.pose.release.clear()
+        self.addCleanup(self.pose.release.set)
+        self.stream = str(uuid4())
+        timestamp = self.offer(source='camera')
+        self.assertEqual(self.live.board_status(), {'monitor_online': False})
+        self.pose.release.set()
+        self.wait_frame(timestamp)
+        self.assertEqual(self.live.board_status()['monitor_status'], 'present')
+        release.set()
+        self.live.close()
+        self.assertIsNone(self.store.board())
+
+    def test_pose_failure_clears_board_observation(self):
+        self.push([frame(0, UP)], source='camera')
+        self.assertEqual(self.live.board_status()['monitor_status'], 'present')
+        self.pose.samples.append({})
+        self.offer(source='camera')
+        deadline = time.monotonic() + 2
+        while self.live.status()['failures'] == 0 and time.monotonic() < deadline:
+            time.sleep(.005)
+        self.assertEqual(self.live.status()['failures'], 1)
+        self.assertEqual(self.live.board_status(), {'monitor_online': False})
 
     def test_empty_camera_frames_through_worker_create_an_absence_once(self):
         self.live.close()
@@ -219,7 +290,7 @@ class StreamTests(unittest.TestCase):
                 res = conn.getresponse()
                 return res.status, json.loads(res.read())
         h = {'Content-Type':'image/jpeg', 'X-Gsy-Boot-Id':self.boot, 'X-Gsy-Stream-Id':self.stream,
-             'X-Gsy-Frame-Us':'10000001'}
+             'X-Gsy-Frame-Us':'10000001', 'X-Gsy-Source':'camera'}
         jpeg = bytes.fromhex('ffd8ffd9')
         for token, headers, status in ((family, h, 401), (board, dict(h, Origin='https://elsewhere'), 403),
                                        (board, dict(h, **{'X-Gsy-Frame-Us':'invalid'}), 400), (board,h,202)):
@@ -247,10 +318,13 @@ class StreamTests(unittest.TestCase):
             reject.read()
             self.assertIsNone(conn.sock)
         self.assertEqual(request('GET','/api/care/stream',family)[0], 401)
-        self.assertTrue(request('GET','/api/care/board',board)[1]['monitor_online'])
+        self.assertEqual(request('GET','/api/care/board',board),
+                         (200, {'event': None, 'monitor_online': True, 'monitor_status': 'present'}))
+        self.assertEqual(request('GET','/api/care/family',family), (200, {'events': []}))
         event = self.store.create('test', 20)
         self.store.action(event['id'], 'cancel')
         self.assertEqual(request('GET','/api/care/board',board)[1]['event']['id'], event['id'])
         self.t += 121
-        self.assertIsNone(request('GET','/api/care/board',board)[1]['event'])
+        self.assertEqual(request('GET','/api/care/board',board),
+                         (200, {'event': None, 'monitor_online': False}))
         self.assertEqual(self.store.board()['state'], 'cancelled')

@@ -31,6 +31,16 @@ def presence_evidence(result):
     return Evidence.EMPTY
 
 
+def pose_monitor_status(sequence, evidence):
+    if evidence is Evidence.PRESENT and not sequence.weak:
+        if sequence.low_since is not None:
+            return 'low'
+        # A reference updated on this frame means the subject is still standing.
+        if sequence.reference is not None and sequence.reference[0] == sequence.last_t:
+            return 'standing'
+    return evidence.value
+
+
 def elapsed_time():
     # On the Linux Hub this also advances across suspend, so late frames expire.
     if hasattr(time, 'CLOCK_BOOTTIME'):
@@ -90,7 +100,7 @@ class ContinuousCare:
         self.retired_boots = deque(maxlen=8)
         self.clock_samples = deque(maxlen=16)
         self.last_us = 0
-        self.last_ok = None
+        self.last_ok = self.observed_status = None
         self.closed = False
         self.stats = dict(accepted=0, processed=0, dropped=0, failures=0,
                           rejected_anchor=0, rejected_future=0, rejected_stale=0, rejected_order=0,
@@ -120,6 +130,7 @@ class ContinuousCare:
                     return
                 if old_boot != boot or now - seen > HEARTBEAT_TIMEOUT_S:
                     self.clock_samples.clear()
+                    self.observed_status = None
                     if self.monitor is not None:
                         self.monitor.reset()
                 if old_boot != boot:
@@ -149,7 +160,7 @@ class ContinuousCare:
                 raise CareError(409, '画面已过期或重复。')
             if self.stream is not None and self.stream != stream:
                 self.retired.append(self.stream)
-                self.last_ok = None
+                self.last_ok = self.observed_status = None
                 if self.monitor is not None:
                     self.monitor.reset()
             self.last_us, self.stream = us, stream
@@ -165,9 +176,17 @@ class ContinuousCare:
             return (self.last_ok is not None and self.monotonic() - self.last_ok < 3
                     and (self.monitor is None or self.monitor.online()))
 
+    def board_status(self):
+        with self.condition:
+            result = {'monitor_online': self.online()}
+            if result['monitor_online'] and self.observed_status is not None:
+                verifying = self.monitor is not None and self.monitor.verifying_camera_fall(MAX_CANDIDATE_AGE_S)
+                result['monitor_status'] = 'verifying' if verifying else self.observed_status
+            return result
+
     def status(self):
         with self.condition:
-            return dict(self.stats, stream_id=self.stream, monitor_online=self.online(),
+            return dict(self.stats, stream_id=self.stream, **self.board_status(),
                         semantic_online=self.monitor.online() if self.monitor is not None else None)
 
     def confirm_fall(self, candidate):
@@ -219,6 +238,12 @@ class ContinuousCare:
                         previous_arrival = frame.received_at
                         result['t_ms'] = frame.us // 1000
                         sequence.observe(result)
+                        evidence = Evidence.UNKNOWN
+                        if frame.source == 'camera':
+                            evidence = Evidence.PRESENT if sequence.confirmed is not None else presence_evidence(result)
+                            self.observed_status = pose_monitor_status(sequence, evidence)
+                        else:
+                            self.observed_status = None
                         inferred = int(self.store.clock() * 1000)
                         self.last_ok = now
                         self.stats.update(processed=self.stats['processed'] + 1, last_frame_us=frame.us,
@@ -235,7 +260,6 @@ class ContinuousCare:
                             # Fresh standing evidence is required for the next fall.
                             sequence = FallSequence()
                         if self.monitor is not None:
-                            evidence = Evidence.PRESENT if candidate else presence_evidence(result)
                             self.monitor.observe(*current, evidence, frame.us / 1e6, self.store.clock(),
                                                  fall=candidate, count_absence=frame.source == 'camera')
                         elif candidate is not None:
@@ -245,7 +269,7 @@ class ContinuousCare:
                     identity = None
                     with self.condition:
                         self.stats['failures'] += 1
-                        self.last_ok = None
+                        self.last_ok = self.observed_status = None
                         if self.monitor is not None:
                             self.monitor.reset()
                     print('CARE_POSE_ERROR', str(error), flush=True)

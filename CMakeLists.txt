@@ -82,6 +82,7 @@ set_target_properties(m2-recorder PROPERTIES SKIP_BUILD_RPATH TRUE)
 add_executable(care-stream
   m2/care_stream.c
   m2/care_stream_camera.c
+  m2/care_preview.c
   m2/care_history.c
   m2/care_avi.c
   m2/care_record.c

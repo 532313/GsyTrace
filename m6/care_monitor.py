@@ -49,7 +49,7 @@ class CareMonitor:
         self.attempted_absence = False
         self.next_absence_attempt = 0
         self.pending_clear = False
-        self.pending_fall = None
+        self.pending_fall = self.verifying_fall = None
         self.pending_absence = None
         self.closed = False
         self.warmup = getattr(generate, 'warmup', None)
@@ -78,6 +78,15 @@ class CareMonitor:
     def online(self):
         with self.condition:
             return self.ready and not self.closed
+
+    def verifying_camera_fall(self, max_age_s):
+        with self.condition:
+            now = self.clock()
+            return not self.closed and any(
+                task is not None and task[0] == self.stream_epoch
+                and task[1].source == 'camera' and now - task[1].received_at <= max_age_s
+                for task in (self.pending_fall, self.verifying_fall)
+            )
 
     def observe(self, boot_id, stream_id, evidence, monotonic_s, wall_s, *,
                 fall=None, count_absence=True):
@@ -115,8 +124,8 @@ class CareMonitor:
             if not available:
                 return 'warmup', None
             if self.pending_fall is not None:
-                task, self.pending_fall = self.pending_fall, None
-                return 'fall', task
+                self.verifying_fall, self.pending_fall = self.pending_fall, None
+                return 'fall', self.verifying_fall
             if self.pending_clear:
                 self.pending_clear = False
                 return 'clear', None
@@ -180,7 +189,11 @@ class CareMonitor:
             kind, task = item
             try:
                 if kind == 'fall':
-                    self.evaluate_fall(task)
+                    try:
+                        self.evaluate_fall(task)
+                    finally:
+                        with self.condition:
+                            self.verifying_fall = None
                 elif kind == 'absence':
                     try:
                         self.evaluate_absence(task)
