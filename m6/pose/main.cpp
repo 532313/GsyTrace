@@ -69,6 +69,32 @@ struct Decoder {
     }
 };
 
+// A blank, covered or saturated view cannot establish that a room is empty.
+// Measure a grid inside the image so the letterbox padding cannot add contrast.
+bool usable_scene(const pose::Letterbox &box, const std::vector<uint8_t> &rgb)
+{
+    unsigned hist[256]{};
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            const int row = box.top + (2 * y + 1) * box.height / 32;
+            const int col = box.left + (2 * x + 1) * box.width / 32;
+            const uint8_t *p = rgb.data() + (row * pose::side + col) * 3;
+            const unsigned luma = (77 * p[0] + 150 * p[1] + 29 * p[2]) / 256;
+            ++hist[luma];
+        }
+    }
+    unsigned accumulated = 0;
+    int low = -1;
+    for (int value = 0; value < 256; ++value) {
+        accumulated += hist[value];
+        if (low < 0 && accumulated >= 13)
+            low = value;
+        if (accumulated >= 244)
+            return value - low >= 20 && value >= 32 && low <= 224;
+    }
+    return false;
+}
+
 // A single model and MJPEG decoder serve the lifetime of the pipe. Each request
 // is a four-byte network-order length and one complete JPEG; replies are JSONL.
 void stream_jpegs(const char *model_path)
@@ -106,7 +132,8 @@ void stream_jpegs(const char *model_path)
         video.rgb(box, rgb);
         std::ostringstream row;
         row << std::fixed << std::setprecision(5) << "{\"width\":" << f.width
-            << ",\"height\":" << f.height << ",\"people\":";
+            << ",\"height\":" << f.height << ",\"usable_scene\":" << (usable_scene(box, rgb) ? "true" : "false")
+            << ",\"people\":";
         model.infer(rgb.data(), box, row);
         std::cout << row.str() << "}" << std::endl;
         if (!std::cout) throw std::runtime_error("cannot write pose results");

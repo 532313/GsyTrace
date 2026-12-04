@@ -67,13 +67,14 @@ for role in rv1106 rk3576; do
         cp m3/requirements.txt "$dir/m3/"
         cp m5/*.json "$dir/m5/"
         cp -R m6/pose "$dir/m6/pose"
+        cp -R m6/qwen "$dir/m6/qwen"
         mkdir "$dir/m5/native"
         cp m5/native/gsy_vlm.cpp "$dir/m5/native/"
         cp m4/asr.lock.json "$dir/m4/"
         install -m755 m4/run "$dir/m4/"
         python3 -m zipfile -e "$wheel" "$dir/vendor"
         PYTHONPYCACHEPREFIX="$work/pycache" python3 -m compileall -q "$dir"
-        install -m755 m7/hub-start m7/install-caption-runtime m7/install-asr-runtime m7/install-care-pose "$dir/"
+        install -m755 m7/hub-start m7/install-caption-runtime m7/install-asr-runtime m7/install-care-pose m7/install-care-qwen "$dir/"
         cp m7/gsytrace@.service m7/gsytrace-playback-caption.conf m7/gsytrace-care-detector.conf m7/hub-check.py "$dir/"
     fi
     (cd "$dir"; find . -type f ! -name FILES.sha256 -print0 | sort -z | xargs -0 sha256sum >FILES.sha256)

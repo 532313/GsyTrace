@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "care_stream.h"
+#include "care_record.h"
 #include <curl/curl.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -25,7 +26,7 @@ static struct {
 } pending;
 static CURL *client;
 static struct curl_slist *common;
-static char stream_id[37];
+static char stream_id[37], boot_id[37], authorization[192];
 static char endpoint[512];
 
 static void stop(int sig)
@@ -154,8 +155,10 @@ static int setup(const char *source)
         read_line("/proc/sys/kernel/random/uuid", id, sizeof(id)) < 0 || strlen(id) != 36 || strlen(boot) != 36)
         return -1;
     strcpy(stream_id, id);
+    strcpy(boot_id, boot);
+    snprintf(authorization, sizeof(authorization), "Authorization: Bearer %s", token);
     if (snprintf(endpoint, sizeof(endpoint), "%s/api/care/frame", base) >= (int)sizeof(endpoint) ||
-        header("Authorization: Bearer ", token) || header("Content-Type: ", "image/jpeg") ||
+        header("", authorization) || header("Content-Type: ", "image/jpeg") ||
         header("Expect:", "") || header("X-Gsy-Boot-Id: ", boot) ||
         header("X-Gsy-Stream-Id: ", id) || header("X-Gsy-Source: ", source))
         return -1;
@@ -261,12 +264,20 @@ int main(int argc, char **argv)
         goto done;
     uint64_t origin = care_now_us();
     fprintf(stderr, "STREAM_START source=%s stream=%s origin_us=%" PRIu64 "\n", source, stream_id, origin);
-    result = test ? replay(argv[2], origin) : care_camera();
+    struct care_record *record = NULL;
+    if (!test) {
+        record = care_record_start(getenv("GSY_CARE_HUB_URL"), authorization, boot_id, stream_id,
+                                   "/mnt/sdcard", CARE_WIDTH, CARE_HEIGHT, CARE_STREAM_FPS);
+        if (!record)
+            fprintf(stderr, "CARE_CLIP history could not be started\n");
+    }
+    result = test ? replay(argv[2], origin) : care_camera(record);
     pthread_mutex_lock(&lock);
     finished = true;
     pthread_cond_signal(&wake);
     pthread_mutex_unlock(&lock);
     pthread_join(sender, NULL);
+    care_record_stop(record);
     free(pending.data);
     fprintf(stderr, "STREAM_END produced=%llu sent=%llu replaced=%llu\n", produced, accepted, replaced);
     if (test && (!accepted || errors))

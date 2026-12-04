@@ -1,4 +1,5 @@
 #include "care_stream.h"
+#include "care_record.h"
 #include "video_input.h"
 #include "rk_mpi_mb.h"
 #include "rk_mpi_sys.h"
@@ -10,9 +11,9 @@
 #define CHECK(call) do { int rc = (call); if (rc != RK_SUCCESS) { \
     fprintf(stderr, "%s failed: 0x%08x\n", #call, (unsigned)rc); goto done; } } while (0)
 
-int care_camera(void)
+int care_camera(struct care_record *record)
 {
-    enum { WIDTH = 640, HEIGHT = 360, CAMERA_FPS = 25, STREAM_FPS = 8 };
+    enum { WIDTH = CARE_WIDTH, HEIGHT = CARE_HEIGHT, CAMERA_FPS = 25, STREAM_FPS = CARE_STREAM_FPS };
     struct video_input *input = video_input_open(WIDTH, HEIGHT);
     if (!input)
         return 1;
@@ -68,6 +69,8 @@ int care_camera(void)
             queued = -1;
         } else if (pts >= next_slot) {
             queued = care_queue_jpeg(jpeg, pack.u32Len, pts);
+            if (queued == 0)
+                care_record_frame(record, jpeg, pack.u32Len, pts);
             if (!next_slot)
                 next_slot = pts;
             /* Keep the time grid when the encoder emits more than eight frames per second. */

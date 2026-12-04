@@ -282,24 +282,44 @@ class ClipHandler(BaseHTTPRequestHandler):
 
     def log_request(self, code='-', size='-'):
         # Continuous frames and telemetry are counted, without high-rate journal writes.
-        if self.path in ('/api/care/frame', '/api/care/stream') and code in (200, 202):
+        if self.path in ('/api/care/frame', '/api/care/stream', '/api/care/clips') and code in (200, 202):
             return
         super().log_request(code, size)
 
-    def respond(self, status, payload, content_type):
+    def response_headers(self, status, content_type, length):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy",
                          "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                         "connect-src 'self'; img-src data:; frame-ancestors 'none'; "
+                         "connect-src 'self'; img-src data:; media-src blob:; frame-ancestors 'none'; "
                          "base-uri 'none'; form-action 'none'")
         self.end_headers()
+
+    def respond(self, status, payload, content_type):
+        self.response_headers(status, content_type, len(payload))
         try:
             self.wfile.write(payload)
         except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def respond_file(self, stream, content_type):
+        self.connection.settimeout(8)
+        self.response_headers(200, content_type, os.fstat(stream.fileno()).st_size)
+        try:
+            deadline = time.monotonic() + 20
+            while True:
+                block = stream.read(64 * 1024)
+                if not block:
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                self.connection.settimeout(remaining)
+                self.wfile.write(block)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
 
     def respond_json(self, status, value):

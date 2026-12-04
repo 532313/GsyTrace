@@ -14,7 +14,8 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from care_events import CareError, CareStore
 from care_http import CareAPI
-from care_stream import ContinuousCare
+from care_presence import Evidence, PresenceWindow
+from care_stream import ContinuousCare, presence_evidence
 from hub import HubServer
 from test_care_events import QuietHandler
 from test_care_detect import DOWN, UP, frame, movement
@@ -47,11 +48,11 @@ class StreamTests(unittest.TestCase):
         self.boot, self.stream = str(uuid4()), str(uuid4())
         self.live.note_clock(self.boot, int(self.t * 1000000))
 
-    def offer(self, delta=.125, stream=None):
+    def offer(self, delta=.125, stream=None, source=None):
         self.t += delta
         now_us = int(self.t * 1000000)
         self.live.note_clock(self.boot, now_us)
-        self.live.offer(self.boot, stream or self.stream, now_us, b'jpeg')
+        self.live.offer(self.boot, stream or self.stream, now_us, b'jpeg', source)
         return now_us
 
     def wait_frame(self, timestamp):
@@ -65,6 +66,33 @@ class StreamTests(unittest.TestCase):
         for sample in samples:
             self.pose.samples.append(sample.copy())
             self.wait_frame(self.offer())
+
+    def test_presence_is_independent_of_single_person_fall_tracking(self):
+        self.assertIs(presence_evidence({'people': [{'score': .8}, {'score': .85}]}), Evidence.PRESENT)
+        self.assertIs(presence_evidence({'people': [{'score': .25}], 'usable_scene': True}), Evidence.UNKNOWN)
+        self.assertIs(presence_evidence({'people': [], 'usable_scene': False}), Evidence.UNKNOWN)
+        self.assertIs(presence_evidence({'people': [], 'usable_scene': True}), Evidence.EMPTY)
+
+    def test_empty_camera_frames_through_worker_create_an_absence_once(self):
+        self.live.close()
+        self.live = ContinuousCare(self.store, self.pose, monotonic=lambda: self.t,
+                                   presence=PresenceWindow(duration_s=.25), generate=lambda *_: '1')
+        self.addCleanup(self.live.close)
+        self.live.note_clock(self.boot, int(self.t * 1000000))
+        empty = {'people': [], 'usable_scene': True, 'width': 640, 'height': 360}
+        for _ in range(4):
+            self.pose.samples.append(empty.copy())
+            self.wait_frame(self.offer(source='replay'))
+        self.assertFalse(self.store.absence_open())
+        for _ in range(5):
+            self.pose.samples.append(empty.copy())
+            self.wait_frame(self.offer(source='camera'))
+        deadline = time.monotonic() + 2
+        while not self.store.absence_open() and time.monotonic() < deadline:
+            time.sleep(.005)
+        self.assertTrue(self.store.absence_open())
+        self.assertEqual([event['source'] for event in self.store.family()], ['absence'])
+        self.assertIsNone(self.store.board())
 
     def test_alert_is_immediate_once_and_rearms_after_recovery(self):
         self.push(movement(DOWN))

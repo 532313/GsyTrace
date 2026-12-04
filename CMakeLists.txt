@@ -79,13 +79,24 @@ target_link_libraries(m2-recorder PRIVATE
 
 set_target_properties(m2-recorder PROPERTIES SKIP_BUILD_RPATH TRUE)
 
-add_executable(care-stream m2/care_stream.c m2/care_stream_camera.c m2/video_input.c)
+add_executable(care-stream
+  m2/care_stream.c
+  m2/care_stream_camera.c
+  m2/care_history.c
+  m2/care_avi.c
+  m2/care_record.c
+  m2/video_input.c
+)
 target_compile_features(care-stream PRIVATE c_std_11)
 target_compile_definitions(care-stream PRIVATE ISP_HW_V30 RKPLATFORM UAPI2)
 target_include_directories(care-stream PRIVATE "$<TARGET_PROPERTY:m2-recorder,INCLUDE_DIRECTORIES>")
 target_link_directories(care-stream PRIVATE "${MEDIA}/lib")
 target_link_options(care-stream PRIVATE "-Wl,-rpath-link,${MEDIA}/lib" "-Wl,-rpath-link,${STAGING}/usr/lib")
-target_link_libraries(care-stream PRIVATE rockit rockchip_mpp rkaiq "${STAGING}/usr/lib/libcurl.so" Threads::Threads)
+target_link_libraries(care-stream PRIVATE rockit rockchip_mpp rkaiq
+  "${STAGING}/usr/lib/libcurl.so"
+  "${STAGING}/usr/lib/libjson-c.so"
+  Threads::Threads
+)
 set_target_properties(care-stream PROPERTIES SKIP_BUILD_RPATH TRUE)
 
 add_executable(m2-ctl m2/m2_ctl.c m2/control_io.c)

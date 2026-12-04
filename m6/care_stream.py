@@ -11,12 +11,24 @@ from collections import deque
 from dataclasses import dataclass
 
 from care_events import CareError
+from care_monitor import CareMonitor, FallCandidate
+from care_presence import Evidence
 from care_sequence import FallSequence
 
 MAX_JPEG = 512 * 1024
 MAX_AGE_MS = 1500
 HEARTBEAT_TIMEOUT_S = 15
 CLOCK_WINDOW_S = 60
+MAX_CANDIDATE_AGE_S = 8
+
+
+def presence_evidence(result):
+    people = result['people']
+    if any(person['score'] >= .50 for person in people):
+        return Evidence.PRESENT
+    if people or result.get('usable_scene') is not True:
+        return Evidence.UNKNOWN
+    return Evidence.EMPTY
 
 
 def elapsed_time():
@@ -69,7 +81,7 @@ class Frame:
 
 
 class ContinuousCare:
-    def __init__(self, store, infer, timeout=20, *, monotonic=elapsed_time):
+    def __init__(self, store, infer, timeout=20, *, monotonic=elapsed_time, generate=None, presence=None):
         self.store, self.infer, self.timeout = store, infer, timeout
         self.monotonic = monotonic
         self.condition = threading.Condition()
@@ -84,12 +96,18 @@ class ContinuousCare:
                           rejected_anchor=0, rejected_future=0, rejected_stale=0, rejected_order=0,
                           last_frame_us=None, last_stream_id=None, last_source=None, last_captured_ms=None, last_received_ms=None, last_inferred_ms=None,
                           last_event=None)
+        self.monitor = (CareMonitor(store, generate, self.confirm_fall, presence=presence, clock=monotonic)
+                        if generate is not None else None)
         self.thread = threading.Thread(target=self.run, name='care-pose', daemon=True)
         self.thread.start()
 
     @classmethod
     def from_environment(cls, store):
-        return cls(store, PosePipe(os.environ['GSY_CARE_POSE'], os.environ['GSY_CARE_MODEL']))
+        generate = None
+        if os.environ.get('GSY_CARE_SEMANTICS') == '1':
+            from care_qwen import QwenPipe
+            generate = QwenPipe.from_environment()
+        return cls(store, PosePipe(os.environ['GSY_CARE_POSE'], os.environ['GSY_CARE_MODEL']), generate=generate)
 
     def note_clock(self, boot, us):
         with self.condition:
@@ -102,6 +120,8 @@ class ContinuousCare:
                     return
                 if old_boot != boot or now - seen > HEARTBEAT_TIMEOUT_S:
                     self.clock_samples.clear()
+                    if self.monitor is not None:
+                        self.monitor.reset()
                 if old_boot != boot:
                     self.retired_boots.append(old_boot)
                     self.stream = self.latest = self.last_ok = None
@@ -130,6 +150,8 @@ class ContinuousCare:
             if self.stream is not None and self.stream != stream:
                 self.retired.append(self.stream)
                 self.last_ok = None
+                if self.monitor is not None:
+                    self.monitor.reset()
             self.last_us, self.stream = us, stream
             if self.latest is not None:
                 self.stats['dropped'] += 1
@@ -140,11 +162,34 @@ class ContinuousCare:
 
     def online(self):
         with self.condition:
-            return self.last_ok is not None and self.monotonic() - self.last_ok < 3
+            return (self.last_ok is not None and self.monotonic() - self.last_ok < 3
+                    and (self.monitor is None or self.monitor.online()))
 
     def status(self):
         with self.condition:
-            return dict(self.stats, stream_id=self.stream, monitor_online=self.online())
+            return dict(self.stats, stream_id=self.stream, monitor_online=self.online(),
+                        semantic_online=self.monitor.online() if self.monitor is not None else None)
+
+    def confirm_fall(self, candidate):
+        with self.condition:
+            if (self.closed or self.anchor is None or
+                    (self.anchor[0], self.stream) != (candidate.boot_id, candidate.stream_id)
+                    or self.monotonic() - candidate.received_at > MAX_CANDIDATE_AGE_S):
+                return
+            capture = None
+            if self.monitor is not None and candidate.source == 'camera':
+                capture = (candidate.boot_id, candidate.stream_id, candidate.frame_us)
+            event = self.store.create('fall', self.timeout, only_if_idle=True, capture=capture,
+                event_key=f'live:{candidate.boot_id}:{candidate.stream_id}:{candidate.frame_us}')
+            if event is None:
+                return
+            record = dict(id=event['id'], boot_id=candidate.boot_id, stream_id=candidate.stream_id,
+                          frame_us=candidate.frame_us, source=candidate.source, low_since_us=candidate.low_since_us,
+                          last_upright_us=candidate.last_upright_us, captured_ms=candidate.captured_ms,
+                          received_ms=candidate.received_ms, inferred_ms=candidate.inferred_ms,
+                          created_ms=event['created_ms'], deadline_ms=event['deadline_ms'])
+            self.stats['last_event'] = record
+            print('CARE_LIVE_EVENT', json.dumps(record), flush=True)
 
     def run(self):
         sequence = FallSequence()
@@ -180,25 +225,29 @@ class ContinuousCare:
                                           last_captured_ms=frame.captured_ms, last_stream_id=frame.stream,
                                           last_source=frame.source, last_received_ms=frame.received_ms,
                                           last_inferred_ms=inferred)
+                        candidate = None
                         if sequence.confirmed is not None:
-                            event = self.store.create('fall', self.timeout, only_if_idle=True,
-                                event_key=f'live:{frame.boot}:{frame.stream}:{frame.us}')
-                            if event is not None:
-                                record = dict(id=event['id'], boot_id=frame.boot, stream_id=frame.stream,
-                                    frame_us=frame.us, source=frame.source, low_since_us=sequence.low_since * 1000,
-                                    last_upright_us=sequence.reference[0] * 1000, captured_ms=frame.captured_ms,
-                                    received_ms=frame.received_ms, inferred_ms=inferred,
-                                    created_ms=event['created_ms'], deadline_ms=event['deadline_ms'])
-                                self.stats['last_event'] = record
-                                print('CARE_LIVE_EVENT', json.dumps(record), flush=True)
+                            annotation = '一人从站姿迅速倒地，倒地后一直保持低位。'
+                            candidate = FallCandidate(frame.boot, frame.stream, frame.us, annotation,
+                                captured_ms=frame.captured_ms, received_ms=frame.received_ms, inferred_ms=inferred,
+                                low_since_us=sequence.low_since * 1000, last_upright_us=sequence.reference[0] * 1000,
+                                source=frame.source, received_at=frame.received_at)
                             # Fresh standing evidence is required for the next fall.
                             sequence = FallSequence()
+                        if self.monitor is not None:
+                            evidence = Evidence.PRESENT if candidate else presence_evidence(result)
+                            self.monitor.observe(*current, evidence, frame.us / 1e6, self.store.clock(),
+                                                 fall=candidate, count_absence=frame.source == 'camera')
+                        elif candidate is not None:
+                            self.confirm_fall(candidate)
                 except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as error:
                     self.infer.close()
                     identity = None
                     with self.condition:
                         self.stats['failures'] += 1
                         self.last_ok = None
+                        if self.monitor is not None:
+                            self.monitor.reset()
                     print('CARE_POSE_ERROR', str(error), flush=True)
         finally:
             self.infer.close()
@@ -209,3 +258,5 @@ class ContinuousCare:
             self.latest = None
             self.condition.notify()
         self.thread.join()
+        if self.monitor is not None:
+            self.monitor.close()

@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 from pathlib import Path
 from uuid import UUID
 
@@ -14,6 +15,29 @@ BOARD = '/api/care/board'
 FAMILY = '/api/care/family'
 FRAME = '/api/care/frame'
 STREAM = '/api/care/stream'
+CLIPS = '/api/care/clips'
+CLIP = '/api/care/clip/'
+CLIP_STATUS = '/api/care/clip-status/'
+
+
+def one_header(handler, key, pattern):
+    values = handler.headers.get_all(key, [])
+    if len(values) != 1 or not re.fullmatch(pattern, values[0]):
+        raise CareError(400, '请求头无效。')
+    return values[0]
+
+
+def uuid_header(handler, key):
+    value = one_header(handler, key, r'[0-9a-f-]{36}')
+    if str(UUID(value)) != value:
+        raise CareError(400, '采集设备标识无效。')
+    return value
+
+
+def clip_length(handler):
+    if handler.headers.get_all('Transfer-Encoding'):
+        raise CareError(400, '录像传输编码无效。')
+    return int(one_header(handler, 'Content-Length', r'[0-9]{1,9}'))
 
 
 class CareAPI:
@@ -24,7 +48,7 @@ class CareAPI:
             raise ValueError("board and family must have different care tokens")
         self.store = store
         self.tokens = {BOARD: board_token, FAMILY: family_token, FRAME: board_token, STREAM: board_token}
-        self.live = None
+        self.live = self.clips = None
 
     @classmethod
     def from_environment(cls):
@@ -36,7 +60,9 @@ class CareAPI:
         api = cls(CareStore(db), os.environ.get('GSY_CARE_BOARD_TOKEN', ''),
                   os.environ.get('GSY_CARE_FAMILY_TOKEN', ''))
         if os.environ.get('GSY_CARE_CONTINUOUS') == '1':
+            from care_clips import CareClips
             from care_stream import ContinuousCare
+            api.clips = CareClips(api.store, Path(db).parent / 'care-clips')
             api.live = ContinuousCare.from_environment(api.store)
         return api
 
@@ -82,9 +108,67 @@ class CareAPI:
         finally:
             handler.protocol_version = protocol
 
+    def serve_clips(self, handler, path):
+        if path.startswith(CLIP) and handler.command == 'GET':
+            event_id = path.removeprefix(CLIP)
+            if str(UUID(event_id)) != event_id:
+                raise CareError(404, '找不到可用的事件片段。')
+            with self.clips.playback(event_id) as video:
+                handler.respond_file(video, 'video/mp4')
+            return
+
+        scope = uuid_header(handler, 'X-Gsy-Boot-Id'), uuid_header(handler, 'X-Gsy-Stream-Id')
+        if path == CLIPS and handler.command == 'GET':
+            handler.respond_json(200, {'jobs': self.store.clip_jobs(*scope)})
+            return
+        if handler.command != 'POST' or path == CLIPS:
+            raise CareError(405, '方法无效。')
+
+        event_id = path.rsplit('/', 1)[-1]
+        prefix = CLIP if path.startswith(CLIP) else CLIP_STATUS
+        if str(UUID(event_id)) != event_id or path != prefix + event_id:
+            raise CareError(404, '找不到可用的事件片段。')
+        content_type = handler.headers.get_content_type()
+        length = clip_length(handler)
+        if prefix == CLIP:
+            if content_type != 'video/x-msvideo':
+                raise CareError(415, '需要 AVI 事件录像。')
+            complete = one_header(handler, 'X-Gsy-Clip-Complete', '[01]') == '1'
+            start_us = int(one_header(handler, 'X-Gsy-Clip-Start-Us', r'[0-9]{1,18}'))
+            end_us = int(one_header(handler, 'X-Gsy-Clip-End-Us', r'[0-9]{1,18}'))
+            status = self.clips.upload(handler, event_id, scope, complete=complete,
+                                       start_us=start_us, end_us=end_us, length=length)
+        else:
+            if content_type != 'application/json':
+                raise CareError(415, '请求须使用 JSON。')
+            if not 0 < length <= 64:
+                raise CareError(400, '请求长度无效。')
+            body = bytearray()
+            deadline = time.monotonic() + 3
+            while len(body) < length:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise CareError(408, '录像状态未传输完成。')
+                handler.connection.settimeout(remaining)
+                try:
+                    block = handler.rfile.read1(length - len(body))
+                except TimeoutError:
+                    raise CareError(408, '录像状态未传输完成。')
+                if not block:
+                    raise CareError(400, '录像状态未传输完成。')
+                body.extend(block)
+            if json.loads(body) != {'status': 'unavailable'}:
+                raise CareError(400, '录像状态无效。')
+            self.store.clip_unavailable(event_id, scope)
+            status = 200
+        handler.respond_json(status, {'ok': True})
+
     def serve(self, handler):
         path = handler.path
-        if path not in (BOARD, FAMILY, '/care') and (self.live is None or path not in (FRAME, STREAM)):
+        media_path = self.clips is not None and (
+            path == CLIPS or path.startswith((CLIP, CLIP_STATUS)))
+        if (not media_path and path not in (BOARD, FAMILY, '/care')
+                and (self.live is None or path not in (FRAME, STREAM))):
             return False
         host = handler.web_host()
         origins = handler.headers.get_all('Origin', [])
@@ -98,11 +182,17 @@ class CareAPI:
                 handler.respond_json(405, {'error': '方法无效。'})
             return True
         credentials = handler.headers.get_all('Authorization', [])
-        expected = ('Bearer ' + self.tokens[path]).encode('ascii')
+        role = path
+        if media_path:
+            role = FAMILY if path.startswith(CLIP) and handler.command == 'GET' else BOARD
+        expected = ('Bearer ' + self.tokens[role]).encode('ascii')
         if len(credentials) != 1 or not hmac.compare_digest(credentials[0].encode('latin-1'), expected):
             handler.respond_json(401, {'error': '配对码无效。'})
             return True
         try:
+            if media_path:
+                self.serve_clips(handler, path)
+                return True
             if path == FRAME:
                 self.receive_frame(handler)
                 return True
@@ -156,4 +246,9 @@ class CareAPI:
         except sqlite3.Error as error:
             print("CARE_DB_ERROR", str(error), flush=True)
             handler.respond_json(503, {'error': '事件暂时不可用。'})
+        except OSError as error:
+            if not media_path:
+                raise
+            print("CARE_CLIP_IO_ERROR", type(error).__name__, flush=True)
+            handler.respond_json(503, {'error': '事件录像暂不可用。'})
         return True
