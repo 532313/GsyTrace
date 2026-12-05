@@ -1,10 +1,9 @@
 #include "care_panel.h"
+#include "care_alarm.h"
 #include "care_client.h"
 
 #include <stdio.h>
 #include <string.h>
-
-LV_FONT_DECLARE(gsy_care_font);
 
 static lv_obj_t *panel, *heading, *detail, *badge, *cancel_button, *help_button, *close_button;
 static char visible_id[37], dismissed[37];
@@ -41,16 +40,19 @@ static lv_obj_t *button(const char *label, int x, unsigned color)
     lv_obj_set_style_bg_color(b, lv_color_hex(color), 0);
     lv_obj_add_event_cb(b, clicked, LV_EVENT_CLICKED, NULL);
     lv_obj_t *txt = lv_label_create(b);
-    lv_obj_set_style_text_font(txt, &gsy_care_font, 0);
+    lv_obj_set_style_text_font(txt, &lv_font_montserrat_18, 0);
     lv_label_set_text(txt, label);
     lv_obj_center(txt);
     return b;
 }
 
-static lv_obj_t *label(lv_obj_t *parent, int y)
+static lv_obj_t *label(lv_obj_t *parent, const lv_font_t *font, int y)
 {
     lv_obj_t *txt = lv_label_create(parent);
-    lv_obj_set_style_text_font(txt, &gsy_care_font, 0);
+    lv_obj_set_width(txt, LV_PCT(92));
+    lv_label_set_long_mode(txt, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(txt, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(txt, font, 0);
     lv_obj_set_style_text_color(txt, lv_color_white(), 0);
     lv_label_set_text(txt, "");
     lv_obj_align(txt, LV_ALIGN_TOP_MID, 0, y);
@@ -59,7 +61,7 @@ static lv_obj_t *label(lv_obj_t *parent, int y)
 
 void care_panel_create(lv_obj_t *screen)
 {
-    badge = label(screen, 0);
+    badge = label(screen, &lv_font_montserrat_18, 0);
     panel = lv_obj_create(screen);
     lv_obj_set_size(panel, LV_PCT(100), LV_PCT(100));
     lv_obj_center(panel);
@@ -68,11 +70,11 @@ void care_panel_create(lv_obj_t *screen)
     lv_obj_set_style_radius(panel, 0, 0);
     lv_obj_set_style_border_width(panel, 0, 0);
     lv_obj_set_style_bg_color(panel, lv_color_hex(0x18344c), 0);
-    heading = label(panel, 35);
-    detail = label(panel, 86);
-    cancel_button = button("我没事", -72, 0x22705a);
-    help_button = button("需要帮助", 72, 0xa43c46);
-    close_button = button("返回", 0, 0x386487);
+    heading = label(panel, &lv_font_montserrat_20, 35);
+    detail = label(panel, &lv_font_montserrat_16, 106);
+    cancel_button = button("I'm okay", -72, 0x22705a);
+    help_button = button("I need help", 72, 0xa43c46);
+    close_button = button("Back", 0, 0x386487);
     show(panel, false);
 }
 
@@ -82,8 +84,9 @@ void care_panel_refresh(void)
         return;
     struct care_status s;
     care_client_get(&s);
+    care_alarm_update(&s);
     bool visible = s.state != CARE_NONE && strcmp(s.id, dismissed) != 0;
-    label_text(badge, s.online ? "" : "提醒未连接");
+    label_text(badge, s.online ? "" : "Alerts offline");
     show(panel, visible);
     if (!visible)
         return;
@@ -97,20 +100,21 @@ void care_panel_refresh(void)
     char line[96] = "";
     const char *title;
     if (!s.online) {
-        title = "提醒未连接";
-        snprintf(line, sizeof(line), "正在重新连接");
+        title = "Alerts offline";
+        snprintf(line, sizeof(line), "Reconnecting...");
     } else if (s.state == CARE_PENDING) {
-        title = s.test ? "测试：需要帮助吗？" : "需要帮助吗？";
+        title = s.test ? "Test: What happened? Do you need some help?"
+                       : "What happened? Do you need some help?";
         if (s.sending)
-            snprintf(line, sizeof(line), "正在发送");
+            snprintf(line, sizeof(line), "Sending your response...");
         else
-            snprintf(line, sizeof(line), "%d 秒后提醒家属", s.remaining_s);
+            snprintf(line, sizeof(line), "Alerting family in %d s", s.remaining_s);
     } else if (s.state == CARE_NOTIFIED) {
-        title = "等待家属接手";
+        title = "Waiting for family to respond";
     } else if (s.state == CARE_ACKNOWLEDGED) {
-        title = "家属已接手";
+        title = "Family acknowledged";
     } else {
-        title = "提醒已取消";
+        title = "Alert cancelled";
     }
     label_text(heading, title);
     label_text(detail, line);

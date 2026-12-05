@@ -55,6 +55,7 @@ for role in rv1106 rk3576; do
         done
         install -m755 deploy/rv1106/rv-app deploy/rv1106/S98gsycare "$dir/"
         install -m755 deploy/rv1106/care-watch "$dir/bin/"
+        install -Dm644 edge/ui/assets/fall-alert.wav "$dir/assets/fall-alert.wav"
         cp edge/ui/font-LICENSE "$dir/"
     else
         git archive "$id" hub | tar -x -C "$dir"

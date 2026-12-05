@@ -13,7 +13,8 @@ NATIVE_SOURCE = LOCK.parent / "native" / "gsy_vlm.cpp"
 DEFAULT_ASSETS = Path("/opt/gsytrace/vlm-runtime")
 CONTROL_PROMPT = ("What is the color and shape of the object in the center, and what color "
                   "is the background? Answer briefly in English.")
-FRAME_PROMPT = "用一句中文描述画面前景中最明显的物体及其可见外形。只描述这张静止图像。"
+FRAME_PROMPT = ("In one English sentence, describe the most prominent object in the foreground and its visible shape. "
+                "Describe only this still image.")
 
 
 def sha256(path):

@@ -15,6 +15,7 @@ if [ -r /etc/gsytrace/care-board.env ]; then
     . /etc/gsytrace/care-board.env
     export GSY_CARE_HUB_URL GSY_CARE_BOARD_TOKEN_FILE GSY_CARE_CONTINUOUS
 fi
+export GSY_CARE_ALERT_WAV="$HERE/assets/fall-alert.wav"
 if [ -r /oem/usr/lib/librockit.so ]; then
     export LD_LIBRARY_PATH="/oem/usr/lib:/oem/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi

@@ -40,8 +40,7 @@ target_link_libraries(gsy-screen-platform PUBLIC lvgl m)
 
 add_executable(gsy-panel
   main.c
-  ui_font.c
-  care_font.c
+  care_alarm.c
   care_panel.c
   care_client.c
   preview_receiver.c

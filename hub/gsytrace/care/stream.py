@@ -163,16 +163,16 @@ class ContinuousCare:
             now = self.monotonic()
             if self.anchor is None or boot != self.anchor[0] or now - self.anchor[2] > HEARTBEAT_TIMEOUT_S:
                 self.stats['rejected_anchor'] += 1
-                raise CareError(409, '等待采集板校时。')
+                raise CareError(409, 'Waiting for the camera board clock to sync.')
             # A finite window lets the two oscillators drift independently.
             offset = min(offset for seen, offset in self.clock_samples if now - seen <= CLOCK_WINDOW_S)
             age_ms = (round(now * 1_000_000) - us - offset) / 1000
             if age_ms < -250 or age_ms > MAX_AGE_MS:
                 self.stats['rejected_future' if age_ms < -250 else 'rejected_stale'] += 1
-                raise CareError(409, '画面时间超出有效范围。')
+                raise CareError(409, 'The frame timestamp is out of range.')
             if us // 1000 <= self.last_us // 1000 or stream in self.retired:
                 self.stats['rejected_order'] += 1
-                raise CareError(409, '画面已过期或重复。')
+                raise CareError(409, 'The frame is stale or duplicated.')
             if self.stream is not None and self.stream != stream:
                 self.retired.append(self.stream)
                 self.last_ok = self.observed_status = None

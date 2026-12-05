@@ -1,4 +1,5 @@
 #include "platform.h"
+#include "care_alarm.h"
 #include "care_client.h"
 #include "care_panel.h"
 #include "preview_receiver.h"
@@ -11,9 +12,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
-LV_FONT_DECLARE(gsy_ui_font);
-LV_FONT_DECLARE(gsy_care_font);
 
 static lv_obj_t *state_label;
 static lv_obj_t *elapsed_label;
@@ -60,12 +58,12 @@ static void show_object(lv_obj_t *object, bool visible)
 static const char *detection_text(enum care_monitor_status status)
 {
     switch (status) {
-    case CARE_MONITOR_PRESENT: return "画面有人";
-    case CARE_MONITOR_EMPTY: return "未检测到人";
-    case CARE_MONITOR_UNKNOWN: return "画面不可判定";
-    case CARE_MONITOR_STANDING: return "已识别站姿";
-    case CARE_MONITOR_LOW: return "正在确认低位";
-    case CARE_MONITOR_VERIFYING: return "正在核对";
+    case CARE_MONITOR_PRESENT: return "Person detected";
+    case CARE_MONITOR_EMPTY: return "No person detected";
+    case CARE_MONITOR_UNKNOWN: return "Camera view unclear";
+    case CARE_MONITOR_STANDING: return "Standing detected";
+    case CARE_MONITOR_LOW: return "Checking for a fall";
+    case CARE_MONITOR_VERIFYING: return "Verifying detection";
     default: return "";
     }
 }
@@ -93,28 +91,28 @@ static void refresh(lv_timer_t *timer)
         struct care_status state;
         care_client_get(&state);
         bool paused = access(pause_file, F_OK) == 0;
-        const char *message = "正在连接检测服务";
+        const char *message = "Connecting...";
         if (pause_write_error)
-            message = "操作失败";
+            message = "Mode change failed";
         else if (paused)
-            message = "检测已暂停";
+            message = "Monitoring paused";
         else if (state.online && state.monitor_online)
-            message = "持续检测中";
+            message = "Monitoring active";
         refresh_preview(paused);
         const char *detail = "";
         if (!paused && state.online && state.monitor_online && !pause_write_error)
             detail = detection_text(state.monitor_status);
         update_label(state_label, message);
         update_label(detection_label, detail);
-        update_label(pause_label, paused ? "恢复检测" : "暂停检测");
+        update_label(pause_label, paused ? "Resume" : "Pause");
         return;
     }
-    static const char *const states[] = {"空闲", "启动中", "录制中", "收尾中"};
+    static const char *const states[] = {"Idle", "Starting", "Recording", "Finishing"};
     static char logged_error[160];
     struct ui_snapshot snapshot;
     ui_recorder_get(&snapshot);
 
-    const char *state = snapshot.online ? states[snapshot.state] : "未连接";
+    const char *state = snapshot.online ? states[snapshot.state] : "Disconnected";
     update_label(state_label, state);
 
     unsigned long long seconds = snapshot.elapsed_ms / 1000;
@@ -122,9 +120,9 @@ static void refresh(lv_timer_t *timer)
     snprintf(elapsed, sizeof(elapsed), "%02llu:%02llu", seconds / 60, seconds % 60);
     update_label(elapsed_label, elapsed);
 
-    const char *message = snapshot.pending ? "请求中" : "";
+    const char *message = snapshot.pending ? "Sending request..." : "";
     if (snapshot.online && snapshot.error[0] && !snapshot.pending)
-        message = "操作失败";
+        message = "Recording command failed";
     update_label(error_label, message);
 
     if (strcmp(logged_error, snapshot.error) != 0) {
@@ -179,7 +177,7 @@ static lv_obj_t *make_button(lv_obj_t *screen, const char *text,
     lv_obj_add_state(button, LV_STATE_DISABLED);
     lv_obj_add_event_cb(button, on_click, LV_EVENT_CLICKED, NULL);
     lv_obj_t *label = lv_label_create(button);
-    lv_obj_set_style_text_font(label, &gsy_ui_font, 0);
+    lv_obj_set_style_text_font(label, &lv_font_montserrat_18, 0);
     lv_obj_set_style_text_color(label, lv_color_white(), 0);
     lv_label_set_text(label, text);
     lv_obj_center(label);
@@ -195,13 +193,13 @@ static void create_preview(lv_obj_t *screen)
     lv_obj_add_flag(preview_canvas, LV_OBJ_FLAG_HIDDEN);
 
     preview_message = lv_label_create(screen);
-    lv_obj_set_style_text_font(preview_message, &gsy_care_font, 0);
-    lv_label_set_text(preview_message, "等待画面");
+    lv_obj_set_style_text_font(preview_message, &lv_font_montserrat_18, 0);
+    lv_label_set_text(preview_message, "Waiting for camera");
     lv_obj_align(preview_message, LV_ALIGN_TOP_MID, 0, 76);
 
     lv_obj_align(state_label, LV_ALIGN_BOTTOM_LEFT, 10, -29);
     detection_label = lv_label_create(screen);
-    lv_obj_set_style_text_font(detection_label, &gsy_care_font, 0);
+    lv_obj_set_style_text_font(detection_label, &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_color(detection_label, lv_color_hex(0xbdd1df), 0);
     lv_obj_align(detection_label, LV_ALIGN_BOTTOM_LEFT, 10, -3);
     lv_obj_t *toggle = make_button(screen, "", 0, 0x217360, toggle_monitor);
@@ -209,7 +207,6 @@ static void create_preview(lv_obj_t *screen)
     lv_obj_align(toggle, LV_ALIGN_BOTTOM_RIGHT, -8, -7);
     set_button_enabled(toggle, true);
     pause_label = lv_obj_get_child(toggle, 0);
-    lv_obj_set_style_text_font(pause_label, &gsy_care_font, 0);
 }
 
 static void create_screen(void)
@@ -220,7 +217,7 @@ static void create_screen(void)
     lv_obj_set_style_text_color(screen, lv_color_white(), 0);
 
     state_label = lv_label_create(screen);
-    lv_obj_set_style_text_font(state_label, continuous ? &gsy_care_font : &gsy_ui_font, 0);
+    lv_obj_set_style_text_font(state_label, &lv_font_montserrat_18, 0);
     lv_obj_set_style_text_color(state_label, lv_color_white(), 0);
     lv_obj_align(state_label, LV_ALIGN_TOP_MID, 0, 24);
     if (continuous) {
@@ -233,12 +230,12 @@ static void create_screen(void)
     lv_obj_align(elapsed_label, LV_ALIGN_TOP_MID, 0, 70);
 
     error_label = lv_label_create(screen);
-    lv_obj_set_style_text_font(error_label, &gsy_ui_font, 0);
+    lv_obj_set_style_text_font(error_label, &lv_font_montserrat_16, 0);
     lv_obj_set_style_text_color(error_label, lv_color_hex(0xffda9d), 0);
     lv_obj_align(error_label, LV_ALIGN_TOP_MID, 0, 96);
 
-    start_button = make_button(screen, "开始", -72, 0x217360, start_clicked);
-    stop_button = make_button(screen, "结束", 72, 0xa13b48, stop_clicked);
+    start_button = make_button(screen, "Start", -72, 0x217360, start_clicked);
+    stop_button = make_button(screen, "Stop", 72, 0xa13b48, stop_clicked);
 }
 
 int main(int argc, char **argv)
@@ -288,6 +285,7 @@ int main(int argc, char **argv)
     if (!continuous)
         ui_recorder_deinit();
     care_preview_close(preview);
+    care_alarm_shutdown();
     care_client_stop();
     ui_platform_close();
     return timer ? 0 : 1;

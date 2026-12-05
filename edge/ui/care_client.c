@@ -115,7 +115,9 @@ static bool parse_event(struct json_object *root, struct care_status *status)
         !json_object_is_type(remaining, json_type_int))
         return false;
     status->remaining_s = json_object_get_int(remaining);
-    status->test = strcmp(text_field(event, "source"), "test") == 0;
+    const char *source = text_field(event, "source");
+    status->test = strcmp(source, "test") == 0;
+    status->fall = strcmp(source, "fall") == 0;
     return true;
 }
 

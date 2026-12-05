@@ -22,6 +22,7 @@ struct care_status {
     enum care_monitor_status monitor_status;
     bool sending;
     bool test;
+    bool fall;
 };
 
 /* Returns 0 when unconfigured, 1 when enabled and -1 for a configuration error. */

@@ -46,20 +46,20 @@ class FramePreview:
             sid = self.parse_session_id(request["session_id"])
             time_ms = request["time_ms"]
         except (KeyError, TypeError, ValueError) as error:
-            raise FrameRequestError(400, "请选择录像和有效的预览时间。") from error
+            raise FrameRequestError(400, "Choose a recording and a valid preview time.") from error
         if type(time_ms) is not int or time_ms < 0:
-            raise FrameRequestError(400, "请选择有效的预览时间。")
+            raise FrameRequestError(400, "Choose a valid preview time.")
         try:
             session, rows = manifest(self.cfg.db, self.device, sid, "video")
         except ValueError as error:
-            raise FrameRequestError(400, "这次录像没有可用的原片清单。") from error
+            raise FrameRequestError(400, "The manifest for this recording is unavailable.") from error
         target_us = session["started_us"] + time_ms * 1000
         matches = [row for row in rows if row["start_us"] <= target_us < row["end_us"]]
         if len(matches) != 1:
-            raise FrameRequestError(400, "这个时间点没有可用画面，请换一个时间点。")
+            raise FrameRequestError(400, "No frame is available at this time. Select a different time.")
         row = matches[0]
         if not self.decode_lock.acquire(blocking=False):
-            raise FrameRequestError(409, "Hub 正在读取另一帧，请稍后再试。")
+            raise FrameRequestError(409, "The Hub is loading another frame. Try again shortly.")
         try:
             path = self.original(self.cfg, sid, row, "video")
             video = SimpleNamespace(path=path, file=row["file"], start_us=row["start_us"],
@@ -88,16 +88,16 @@ class FramePreview:
 
         frame_id = request.get("frame_id")
         if not isinstance(frame_id, str) or re.fullmatch(r"[0-9a-f]{32}", frame_id) is None:
-            raise FrameRequestError(400, "请先预览要分析的画面。")
+            raise FrameRequestError(400, "Preview a frame before generating its caption.")
         with self.cache_lock:
             preview = self.previews.get(frame_id)
         if preview is None:
-            raise FrameRequestError(410, "这张预览已过期，请重新预览。")
+            raise FrameRequestError(410, "This preview expired. Preview the frame again.")
         assets = os.environ.get("GSYTRACE_CAPTION_ASSETS")
         if not assets:
-            raise FrameRequestError(503, "RK3576 模型还没有配置。")
+            raise FrameRequestError(503, "The RK3576 model is not configured.")
         if not self.infer_lock.acquire(blocking=False):
-            raise FrameRequestError(409, "RK3576 正在分析另一帧，请稍后再试。")
+            raise FrameRequestError(409, "The RK3576 is captioning another frame. Try again shortly.")
         try:
             if self.runtime is None:
                 self.runtime = checked_runtime(asset_dir=Path(assets))

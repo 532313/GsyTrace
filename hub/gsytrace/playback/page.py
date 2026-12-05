@@ -1,13 +1,13 @@
 """The Hub's same-origin controls for playback and single-frame inference."""
 
 PLAYBACK_PAGE = r"""<!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GsyTrace 回放与图注</title>
+<title>GsyTrace Playback and Captions</title>
 <style>
-  :root { color-scheme: light; font-family: Inter, "PingFang SC", "Microsoft YaHei", sans-serif;
+  :root { color-scheme: light; font-family: Inter, system-ui, sans-serif;
     line-height: 1.55; background: #f1f5f2; color: #152b23; }
   * { box-sizing: border-box; }
   body { margin: 0; }
@@ -52,22 +52,22 @@ PLAYBACK_PAGE = r"""<!doctype html>
 </head>
 <body>
 <main>
-<h1>GsyTrace 回放与图注</h1>
+<h1>GsyTrace Playback and Captions</h1>
 <form id="playback-form" class="panel" aria-labelledby="playback-title">
   <fieldset id="controls" disabled>
-    <label for="session">录制会话（用于回放和图注）</label>
+    <label for="session">Recording session</label>
     <select id="session" name="session_id" aria-describedby="session-info"></select>
     <p class="session-info" id="session-info"></p>
-    <section class="range-group" aria-label="播放范围">
-      <h2 id="playback-title">小屏回放</h2>
+    <section class="range-group" aria-label="Playback range">
+      <h2 id="playback-title">Playback on the device</h2>
       <div class="range-label">
-        <label for="start">开始时间</label>
+        <label for="start">Start time</label>
         <output id="start-time" for="start"></output>
       </div>
       <input id="start" name="start_ms" type="range" min="0" step="100"
         aria-describedby="duration">
       <div class="range-label">
-        <label for="end">结束时间</label>
+        <label for="end">End time</label>
         <output id="end-time" for="end"></output>
       </div>
       <input id="end" name="end_ms" type="range" step="100" aria-describedby="duration">
@@ -75,34 +75,34 @@ PLAYBACK_PAGE = r"""<!doctype html>
     </section>
   </fieldset>
   <div class="actions">
-    <button id="submit" type="submit" disabled>发送到小屏</button>
-    <p id="feedback" role="status" aria-live="polite">正在读取录制会话…</p>
+    <button id="submit" type="submit" disabled>Send to device</button>
+    <p id="feedback" role="status" aria-live="polite">Loading recordings…</p>
   </div>
   <p id="active"></p>
 </form>
 <section class="panel" aria-labelledby="frame-title">
-  <h2 id="frame-title">单帧推理</h2>
+  <h2 id="frame-title">Single-frame captioning</h2>
   <fieldset id="frame-controls" disabled>
     <div class="range-label">
-      <label for="frame-seek">选择一帧的时间</label>
+      <label for="frame-seek">Frame time</label>
       <output id="frame-time" for="frame-seek"></output>
     </div>
     <input id="frame-seek" type="range" step="1" aria-describedby="session-info">
     <div class="actions frame-actions">
-      <button id="frame-preview" type="button">预览这一帧</button>
-      <button id="frame-infer" type="button" disabled>运行单帧推理</button>
+      <button id="frame-preview" type="button">Preview frame</button>
+      <button id="frame-infer" type="button" disabled>Generate caption</button>
     </div>
   </fieldset>
   <p id="frame-feedback" role="status" aria-live="polite"></p>
   <div id="frame-result" hidden>
-    <img class="frame-image" id="frame-image" alt="所选时间对应的原始视频帧">
+    <img class="frame-image" id="frame-image" alt="Original video frame at the selected time">
     <dl class="frame-details">
-      <dt>所选时间</dt><dd id="frame-requested"></dd>
-      <dt>实际帧时间</dt><dd id="frame-source"></dd>
-      <dt>原始分片</dt><dd id="frame-segment"></dd>
+      <dt>Selected time</dt><dd id="frame-requested"></dd>
+      <dt>Actual frame time</dt><dd id="frame-source"></dd>
+      <dt>Source segment</dt><dd id="frame-segment"></dd>
     </dl>
     <div id="frame-caption-result" class="caption-result" hidden>
-      <strong>模型图注</strong>
+      <strong>Model caption</strong>
       <p id="frame-caption"></p>
       <small id="frame-elapsed"></small>
     </div>
@@ -195,8 +195,8 @@ function useFrameRecording() {
 
 function showActive(selection) {
   active.textContent = selection
-    ? "已发送 " + selection.session_id + " · " + clock(selection.start_ms)
-      + " 至 " + clock(selection.end_ms)
+    ? "Sent " + selection.session_id + " · " + clock(selection.start_ms)
+      + " to " + clock(selection.end_ms)
     : "";
 }
 
@@ -207,7 +207,7 @@ function updateLabels() {
   endTime.textContent = clock(finish);
   start.setAttribute("aria-valuetext", clock(begin));
   end.setAttribute("aria-valuetext", clock(finish));
-  duration.textContent = "片段时长 " + (finish - begin) / 1000 + " 秒，可选 1–30 秒";
+  duration.textContent = "Clip duration: " + (finish - begin) / 1000 + " s (choose 1–30 s)";
 }
 
 function updateEnd(preferred) {
@@ -222,7 +222,7 @@ function updateEnd(preferred) {
 
 function loadSelection(selection) {
   const { total, first, last } = recordings.get(session.value);
-  sessionInfo.textContent = "总时长 " + clock(total) + " · 可播 " + clock(first) + " 至 " + clock(last);
+  sessionInfo.textContent = "Duration: " + clock(total) + " · Available range: " + clock(first) + " to " + clock(last);
   start.min = first;
   start.max = last - 1000;
   start.value = selection ? selection.start_ms : first;
@@ -230,10 +230,11 @@ function loadSelection(selection) {
 }
 
 async function api(path, config) {
-  const response = await fetch(path, { cache: "no-store", mode: "same-origin", ...config });
+  const response = await fetch(path, { cache: "no-store", mode: "same-origin", ...config })
+    .catch(() => { throw new Error("Cannot connect to the Hub. Try again."); });
   const body = await response.json().catch(() => null);
   if (!response.ok || !body) {
-    throw new Error(body && body.error ? body.error : "Hub 请求失败（HTTP " + response.status + "）");
+    throw new Error(body && body.error ? body.error : "Hub request failed (HTTP " + response.status + ")");
   }
   return body;
 }
@@ -257,22 +258,22 @@ previewButton.addEventListener("click", async () => {
   const revision = frameRevision;
   const request = { session_id: session.value, time_ms: Number(frameSeek.value) };
   previewButton.disabled = true;
-  frameMessage("正在从原片提取这一帧…");
+  frameMessage("Extracting the frame from the recording…");
   try {
     const { frame_id, image_base64, frame } = await post("/api/frame/preview", request);
     if (revision !== frameRevision) return;
     if (!frame_id || typeof image_base64 !== "string" || !frame
         || frame.session_id !== request.session_id || frame.requested_ms !== request.time_ms) {
-      throw new Error("Hub 返回的帧与选择不一致，请重新预览。");
+      throw new Error("The Hub returned a different frame. Preview it again.");
     }
     currentFrame = { id: frame_id, source: frame };
     frameImage.src = "data:image/png;base64," + image_base64;
     frameRequested.textContent = frameClock(frame.requested_ms * 1000, 3);
     frameSource.textContent = frameClock(frame.source_us);
-    frameSegment.textContent = frame.segment_file + " · 片内 " + frameClock(frame.segment_us);
+    frameSegment.textContent = frame.segment_file + " · At " + frameClock(frame.segment_us);
     frameResult.hidden = false;
     inferButton.disabled = false;
-    frameMessage("原帧已显示，可以生成图注。");
+    frameMessage("Frame ready for captioning.");
   } catch (error) {
     if (revision === frameRevision) frameMessage(error.message, true);
   } finally {
@@ -287,19 +288,19 @@ inferButton.addEventListener("click", async () => {
   previewButton.disabled = true;
   inferButton.disabled = true;
   frameCaptionResult.hidden = true;
-  frameMessage("正在对这一帧运行模型…");
+  frameMessage("Generating the caption…");
   try {
     const { frame, caption, elapsed_ms } = await post("/api/frame/infer", { frame_id: captured.id });
     if (revision !== frameRevision) return;
     const sourceFields = ["session_id", "requested_ms", "source_us", "segment_file", "segment_us", "frame_sha256"];
     if (!frame || !sourceFields.every(field => frame[field] === captured.source[field])
         || typeof caption !== "string" || !caption.trim()) {
-      throw new Error("Hub 返回的图注与预览帧不一致，请重新生成。");
+      throw new Error("The caption does not match the previewed frame. Generate it again.");
     }
     frameCaption.textContent = caption;
-    frameElapsed.textContent = Number.isFinite(elapsed_ms) ? "推理耗时 " + (elapsed_ms / 1000).toFixed(2) + " 秒" : "";
+    frameElapsed.textContent = Number.isFinite(elapsed_ms) ? "Inference time: " + (elapsed_ms / 1000).toFixed(2) + " s" : "";
     frameCaptionResult.hidden = false;
-    frameMessage("图注已生成。");
+    frameMessage("Caption ready.");
   } catch (error) {
     if (revision === frameRevision) frameMessage(error.message, true);
   } finally {
@@ -333,11 +334,11 @@ form.addEventListener("submit", async event => {
   };
   controls.disabled = true;
   submit.disabled = true;
-  message("正在发送…");
+  message("Sending…");
   try {
     const { selected } = await post("/api/selection", request);
     showActive(selected);
-    message("已选中片段。请在小屏点 Play。");
+    message("Clip selected. Tap Play on the device.");
   } catch (error) {
     message(error.message, true);
   } finally {
@@ -362,12 +363,12 @@ async function init() {
       recordings.set(entry.session_id, { total, first, last, frameFirst, frameLast });
       const option = document.createElement("option");
       option.value = entry.session_id;
-      option.textContent = "录像 " + (sessions.length - index) + " · 时长 " + clock(total)
+      option.textContent = "Recording " + (sessions.length - index) + " · " + clock(total)
         + " · " + entry.session_id.slice(0, 8);
       session.appendChild(option);
     }
     if (recordings.size === 0) {
-      message("暂无可播放的录制会话。录制同步后请刷新。");
+      message("No recordings are ready to play. Refresh after the recording syncs.");
       return;
     }
     const saved = selected && recordings.has(selected.session_id) ? selected : null;

@@ -1,4 +1,4 @@
-"""校正一个会话，或把选定会话连同原声导出为离线 HTML。"""
+"""Correct a session transcript or export selected sessions with their original audio as offline HTML."""
 import argparse
 import base64
 import hashlib
@@ -22,7 +22,7 @@ esc = html.escape
 
 
 def page(title, content):
-    return (f'<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+    return (f'<!doctype html><html lang="en"><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width, initial-scale=1">'
             f'<title>{esc(title)}</title><style>{STYLE}</style>'
             f'<body><h1>{esc(title)}</h1>{content}</body></html>').encode("utf-8")
@@ -37,19 +37,19 @@ def stamp(ms):
 def load_session(db, sid):
     attempt = db.execute("SELECT * FROM attempts WHERE session_id=?", (sid,)).fetchone()
     if attempt is None:
-        raise ValueError(f"会话尚未转录 {sid}")
+        raise ValueError(f"This session has not been transcribed: {sid}")
     notes = db.execute(
         "SELECT * FROM notes WHERE session_id=? ORDER BY start_ms,seq", (sid,)
     ).fetchall()
     if not notes:
-        raise ValueError(f"会话没有可校正的音频分片 {sid}")
+        raise ValueError(f"No audio segments to review in this session: {sid}")
     return attempt, notes
 
 
 def media_bytes(note):
     data = Path(note["cache_file"]).read_bytes()
     if hashlib.sha256(data).hexdigest() != note["sha256"]:
-        raise ValueError(f'缓存原片的 SHA-256 与清单不一致 {note["path"]}')
+        raise ValueError(f'The cached file does not match the manifest SHA-256: {note["path"]}')
     return data
 
 
@@ -61,54 +61,54 @@ def pictures(db, sid, audio_seq, editing):
     for v in videos:
         link = ""
         if editing and v["cache_file"] and Path(v["cache_file"]).is_file():
-            link = f' <a href="/video/{v["video_seq"]}" target="_blank" rel="noopener">播放该 MP4</a>'
+            link = f' <a href="/video/{v["video_seq"]}" target="_blank" rel="noopener">Play MP4</a>'
         items.append(f'<li>{stamp(v["start_ms"])} – {stamp(v["end_ms"])} · '
                      f'<code>{esc(v["path"])}</code>{link}<br>'
                      f'SHA-256 <code>{esc(v["sha256"])}</code></li>')
     if not items:
-        return "<p>本音频区间没有相交的视频分片。</p>"
-    return '<div class="source">同一时段的现场画面<ul>' + ''.join(items) + '</ul></div>'
+        return "<p>No video segments overlap this audio segment.</p>"
+    return '<div class="source">Video from the same time range<ul>' + ''.join(items) + '</ul></div>'
 
 
 def session_view(db, sid, token=None):
     attempt, notes = load_session(db, sid)
-    mode = {"normal": "操作并口述", "spoken_only": "仅口述操作"}[attempt["mode"]]
+    mode = {"normal": "Action with narration", "spoken_only": "Narration only"}[attempt["mode"]]
     parts = [f'<section><h2>{esc(attempt["label"])}</h2><p>{mode} · '
-             f'会话 <code>{esc(sid)}</code></p>',
-             f'<p class="source">设备 <code>{esc(attempt["device_id"])}</code> · '
-             f'启动编号 <code>{esc(attempt["boot_id"])}</code><br>'
-             f'SenseVoice 版本 <code>{esc(attempt["asr_revision"])}</code> · '
-             f'VAD 版本 <code>{esc(attempt["vad_revision"])}</code></p>',
-             '<p>时间范围来自录制的音频分片，以录制开始为零点。回听后再确认具体词句。</p>']
+             f'Session <code>{esc(sid)}</code></p>',
+             f'<p class="source">Device <code>{esc(attempt["device_id"])}</code> · '
+             f'Boot ID <code>{esc(attempt["boot_id"])}</code><br>'
+             f'SenseVoice version <code>{esc(attempt["asr_revision"])}</code> · '
+             f'VAD version <code>{esc(attempt["vad_revision"])}</code></p>',
+             '<p>Times are relative to the start of the recording. Listen to each segment before confirming its transcript.</p>']
     for n in notes:
         seq, raw, corrected = n["seq"], n["raw_text"], n["corrected_text"]
         url = (f'/audio/{seq}' if token else
                'data:audio/wav;base64,' + base64.b64encode(media_bytes(n)).decode("ascii"))
-        parts.append(f'<article id="n{seq}"><h3>音频分片 {seq} · '
+        parts.append(f'<article id="n{seq}"><h3>Audio segment {seq} · '
                      f'{stamp(n["start_ms"])} – {stamp(n["end_ms"])}</h3>'
-                     f'<p class="source">原片 <code>{esc(n["path"])}</code><br>'
+                     f'<p class="source">Original file <code>{esc(n["path"])}</code><br>'
                      f'SHA-256 <code>{esc(n["sha256"])}</code></p>'
                      f'<audio controls preload="none" src="{url}"></audio>'
-                     f'<p>SenseVoice 原文</p><p class="transcript">{esc(raw) or "（空）"}</p>')
+                     f'<p>SenseVoice transcript</p><p class="transcript">{esc(raw) or "(Empty)"}</p>')
         current = raw if corrected is None else corrected
-        state = "待人工核对" if corrected is None else f'人工已确认 · 版本 {n["revision"]}'
+        state = "Awaiting review" if corrected is None else f'Reviewed · Revision {n["revision"]}'
         if token:
             parts.append(f'<form method="post" action="/save/{seq}" accept-charset="UTF-8">'
                          f'<input type="hidden" name="token" value="{token}">'
                          f'<input type="hidden" name="revision" value="{n["revision"]}">'
-                         f'<label>校正文稿（{state}）<br>'
+                         f'<label>Corrected transcript ({state})<br>'
                          f'<textarea name="text" rows="3">\n{esc(current)}</textarea></label><br>'
-                         f'<label>操作<br><textarea name="operation" rows="2">\n'
+                         f'<label>Action<br><textarea name="operation" rows="2">\n'
                          f'{esc(n["operation"])}</textarea></label><br>'
-                         f'<label>观察（录音未提及时留空）<br>'
-                         f'<textarea name="observation" rows="2" placeholder="未记录">\n'
+                         f'<label>Observation (leave blank if absent from the recording)<br>'
+                         f'<textarea name="observation" rows="2" placeholder="Not recorded">\n'
                          f'{esc(n["observation"])}</textarea></label><br>'
-                         f'<button>保存此分片</button></form>')
+                         f'<button>Save segment</button></form>')
         else:
-            parts.append(f'<p>复盘文稿（{state}）</p>'
-                         f'<p class="transcript">{esc(current) or "（空）"}</p>')
-            for field, label in (("operation", "操作"), ("observation", "观察")):
-                parts.append(f'<p class="transcript"><b>{label}</b>　{esc(n[field]) or "未记录"}</p>')
+            parts.append(f'<p>Transcript ({state})</p>'
+                         f'<p class="transcript">{esc(current) or "(Empty)"}</p>')
+            for field, label in (("operation", "Action"), ("observation", "Observation")):
+                parts.append(f'<p class="transcript"><b>{label}</b> {esc(n[field]) or "Not recorded"}</p>')
         parts.append(pictures(db, sid, seq, bool(token)))
         parts.append("</article>")
     return "".join(parts) + "</section>"
@@ -136,7 +136,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
 
     def message(self, code, text):
         self.send_bytes(code, "text/html; charset=utf-8",
-                        page("口述复盘", f'<p>{esc(text)}</p><a href="/">重新打开会话</a>'))
+                        page("Transcript Review", f'<p>{esc(text)}</p><a href="/">Reopen session</a>'))
 
     def do_GET(self):
         path = urlsplit(self.path).path
@@ -144,11 +144,11 @@ class ReviewHandler(BaseHTTPRequestHandler):
         try:
             if path == "/":
                 content = session_view(self.db, srv.sid, srv.token)
-                self.send_bytes(200, "text/html; charset=utf-8", page("口述校正", content))
+                self.send_bytes(200, "text/html; charset=utf-8", page("Transcript Editor", content))
             elif path.startswith(("/audio/", "/video/")):
                 kind, seq = path[1:].split("/", 1)
                 if not seq.isascii() or not seq.isdigit():
-                    return self.message(404, "分片地址无效")
+                    return self.message(404, "Invalid segment URL.")
                 if kind == "audio":
                     sql = "SELECT * FROM notes WHERE session_id=? AND seq=?"
                     mime = "audio/wav"
@@ -157,28 +157,28 @@ class ReviewHandler(BaseHTTPRequestHandler):
                     mime = "video/mp4"
                 source = self.db.execute(sql, (srv.sid, seq)).fetchone()
                 if source is None or not source["cache_file"]:
-                    return self.message(404, "该原片尚未缓存")
+                    return self.message(404, "The original file has not been cached yet.")
                 self.send_bytes(200, mime, media_bytes(source))
             else:
-                self.message(404, "页面不存在")
+                self.message(404, "Page not found.")
         except (OSError, ValueError, sqlite3.Error) as error:
             self.message(500, str(error))
 
     def do_POST(self):
         path = urlsplit(self.path).path
         if not (path.startswith("/save/") and path[6:].isascii() and path[6:].isdigit()):
-            return self.message(404, "分片地址无效")
+            return self.message(404, "Invalid segment URL.")
         try:
             size = int(self.headers.get("Content-Length", "-1"))
             if not 0 < size <= 65536:
-                return self.message(413, "表单为空或过长")
+                return self.message(413, "The form is empty or too large.")
             fields = parse_qs(self.rfile.read(size).decode("utf-8"), keep_blank_values=True,
                               max_num_fields=5, errors="strict")
             for name in ("token", "text", "operation", "observation", "revision"):
                 if len(fields.get(name, [])) != 1:
-                    raise ValueError("表单字段缺失或重复")
+                    raise ValueError("A form field is missing or duplicated.")
             if fields["token"][0] != self.server.token:
-                return self.message(403, "请重新打开本次校正页")
+                return self.message(403, "Reopen the transcript editor and try again.")
             seq, revision = path[6:], int(fields["revision"][0])
             with self.db as db:
                 result = db.execute(
@@ -187,7 +187,7 @@ class ReviewHandler(BaseHTTPRequestHandler):
                     (fields["text"][0], fields["operation"][0].strip(),
                      fields["observation"][0].strip(), self.server.sid, seq, revision))
             if result.rowcount != 1:
-                return self.message(409, "本页已过期。请先复制你的改字，再打开最新版本核对。")
+                return self.message(409, "This page is out of date. Copy your edits, then reopen the latest revision.")
         except (ValueError, UnicodeError) as error:
             return self.message(400, str(error))
         except sqlite3.Error as error:
@@ -218,19 +218,19 @@ def main():
             load_session(db, args.session)
             with ThreadingHTTPServer(("127.0.0.1", args.port), ReviewHandler) as srv:
                 srv.db_uri, srv.sid, srv.token = db_uri, args.session, secrets.token_hex(20)
-                print(f"浏览器校正 http://127.0.0.1:{srv.server_port}/   Ctrl+C 停止", flush=True)
+                print(f"Transcript editor http://127.0.0.1:{srv.server_port}/   Press Ctrl+C to stop", flush=True)
                 try:
                     srv.serve_forever()
                 except KeyboardInterrupt:
                     pass
         else:
             if len(set(args.session)) != len(args.session):
-                raise ValueError("导出参数里同一会话出现了两次")
+                raise ValueError("A session was specified more than once.")
             db.execute("BEGIN")
             content = "".join(session_view(db, sid) for sid in args.session)
             db.rollback()
-            report = page("GsyTrace 口述复盘", "<p>原声已内嵌。视频按原片路径、时间和 SHA-256 回查。</p>" + content)
-            # 在同一目录写完，最后一次性公开文件名，避免覆盖旧报告。
+            report = page("GsyTrace Transcript Review", "<p>Original audio is embedded. Use the file path, time, and SHA-256 to locate the source video.</p>" + content)
+            # Publish the finished report without overwriting an existing export.
             with NamedTemporaryFile(dir=args.out.parent, delete=False) as tmp:
                 tmp_path = Path(tmp.name)
                 try:
@@ -240,7 +240,7 @@ def main():
                     os.link(tmp_path, args.out)
                 finally:
                     tmp_path.unlink(missing_ok=True)
-            print(f"已导出 {args.out} · {len(args.session)} 次尝试")
+            print(f"Exported {args.out} ({len(args.session)} sessions)")
     finally:
         db.close()
 

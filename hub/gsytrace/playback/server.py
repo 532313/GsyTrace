@@ -32,7 +32,7 @@ STEP_MS = STEP // 1000
 
 def parse_session_id(sid):
     if not isinstance(sid, str) or str(UUID(sid)) != sid:
-        raise ValueError("请选择有效的录像。")
+        raise ValueError("Select a valid recording.")
     return sid
 
 
@@ -48,10 +48,10 @@ class Selection:
             sid, begin, end = (value[name] for name in ("session_id", "start_ms", "end_ms"))
             parse_session_id(sid)
         except (KeyError, TypeError, ValueError) as error:
-            raise ValueError("请选择有效的录像。") from error
+            raise ValueError("Select a valid recording.") from error
         if (type(begin) is not int or type(end) is not int or begin < 0
                 or not 1000 <= end - begin <= 30_000 or (end - begin) % STEP_MS):
-            raise ValueError("请选择 1 至 30 秒的片段。")
+            raise ValueError("Select a clip between 1 and 30 seconds long.")
         return cls(sid, begin, end)
 
 
@@ -234,7 +234,7 @@ class Playback:
     def select(self, choice):
         from gsytrace.sync.sources import manifest
         if choice.start_ms % STEP_MS:
-            raise ValueError("起止时间须以 0.1 秒为单位。")
+            raise ValueError("Set the start and end in 0.1-second increments.")
         try:
             matches = available_sessions(self.cfg.db, choice.session_id)
             if not matches or not matches[0]["start_ms"] <= choice.start_ms < choice.end_ms <= matches[0]["end_ms"]:
@@ -246,7 +246,7 @@ class Playback:
             matching_segments(video, "video", begin, end)
             matching_segments(audio, "audio", begin, end)
         except ValueError as error:
-            raise ValueError("这段时间没有连续的画面和原声，请调整起止时间。") from error
+            raise ValueError("There is a gap in the video or audio. Adjust the start and end times.") from error
         with self.choice_lock:
             write_json(self.state, asdict(choice))
             self.choice = choice
@@ -345,13 +345,13 @@ class ClipHandler(BaseHTTPRequestHandler):
                 payload = playback.clip(choice)
             except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
                 print("CLIP_ERROR", str(error), flush=True)
-                self.respond_json(503, {"error": "片段暂时不可用。"})
+                self.respond_json(503, {"error": "The clip is temporarily unavailable."})
                 return
             self.respond(200, payload, "application/octet-stream")
             print("SENT", len(payload), choice.session_id, choice.start_ms, choice.end_ms, flush=True)
         elif self.path in ("/", "/api/sessions"):
             if not self.web_host():
-                self.respond_json(403, {"error": "请通过 Hub 地址打开页面。"})
+                self.respond_json(403, {"error": "Open the page using the Hub address."})
                 return
             if self.path == "/":
                 self.respond(200, PLAYBACK_PAGE.encode(), "text/html; charset=utf-8")
@@ -361,7 +361,7 @@ class ClipHandler(BaseHTTPRequestHandler):
                 self.respond_json(200, {"sessions": sessions, "selected": asdict(playback.selected())})
             except (OSError, sqlite3.Error) as error:
                 print("SESSIONS_ERROR", error, flush=True)
-                self.respond_json(503, {"error": "读取录像列表失败，请稍后重试。"})
+                self.respond_json(503, {"error": "Could not load recordings. Try again later."})
         else:
             self.send_error(404)
 
@@ -373,10 +373,10 @@ class ClipHandler(BaseHTTPRequestHandler):
             return
         host = self.web_host()
         if not host or self.headers.get_all("Origin", []) != [f"http://{host}"]:
-            self.respond_json(403, {"error": "请在 Hub 页面内操作。"})
+            self.respond_json(403, {"error": "Make the request from the Hub page."})
             return
         if self.headers.get_content_type() != "application/json":
-            self.respond_json(415, {"error": "请求须使用 JSON 格式。"})
+            self.respond_json(415, {"error": "Use JSON for this request."})
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -386,7 +386,7 @@ class ClipHandler(BaseHTTPRequestHandler):
             if not isinstance(request, dict):
                 raise ValueError
         except ValueError:
-            self.respond_json(400, {"error": "请求参数无效。"})
+            self.respond_json(400, {"error": "Invalid request."})
             return
         playback = self.server.playback
         if self.path == "/api/selection":
@@ -398,7 +398,7 @@ class ClipHandler(BaseHTTPRequestHandler):
                 return
             except (OSError, sqlite3.Error) as error:
                 print("SELECTION_ERROR", error, flush=True)
-                self.respond_json(503, {"error": "片段未保存，请稍后重试。"})
+                self.respond_json(503, {"error": "Could not save the clip. Try again later."})
                 return
             self.respond_json(200, {"selected": asdict(choice)})
             return
@@ -410,7 +410,7 @@ class ClipHandler(BaseHTTPRequestHandler):
             return
         except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
             print("FRAME_ERROR", self.path, str(error), flush=True)
-            message = "读取原片画面失败，请稍后重试。" if preview else "RK3576 推理失败，请稍后重试。"
+            message = "Could not load a frame from the recording. Try again later." if preview else "RK3576 inference failed. Try again later."
             self.respond_json(503, {"error": message})
             return
         self.respond_json(200, result)

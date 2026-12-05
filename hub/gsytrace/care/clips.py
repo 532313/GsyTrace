@@ -27,13 +27,13 @@ class CareClips:
 
     def path(self, event_id):
         if str(UUID(event_id)) != event_id:
-            raise CareError(404, '找不到可用的事件片段。')
+            raise CareError(404, 'No recording is available for this event.')
         return self.root / f'{event_id}.mp4'
 
     @staticmethod
     def receive(handler, path, length):
         if not 12 <= length <= MAX_UPLOAD:
-            raise CareError(413, '录像大小超出限制。')
+            raise CareError(413, 'The recording exceeds the size limit.')
         digest = hashlib.sha256()
         deadline = time.monotonic() + 50
         with path.open('wb') as output:
@@ -41,14 +41,14 @@ class CareClips:
             while remaining:
                 duration = deadline - time.monotonic()
                 if duration <= 0:
-                    raise CareError(408, '录像未传输完成。')
+                    raise CareError(408, 'The recording transfer did not finish.')
                 handler.connection.settimeout(min(5, duration))
                 try:
                     block = handler.rfile.read1(min(remaining, 64 * 1024))
                 except TimeoutError:
-                    raise CareError(408, '录像未传输完成。')
+                    raise CareError(408, 'The recording transfer did not finish.')
                 if not block:
-                    raise CareError(400, '录像未传输完成。')
+                    raise CareError(400, 'The recording transfer did not finish.')
                 output.write(block)
                 digest.update(block)
                 remaining -= len(block)
@@ -59,7 +59,7 @@ class CareClips:
         with source.open('rb') as incoming:
             magic = incoming.read(12)
         if magic[:4] != b'RIFF' or magic[8:] != b'AVI ':
-            raise CareError(422, '录像不是有效的 AVI 文件。')
+            raise CareError(422, 'The recording is not a valid AVI file.')
         try:
             probe = subprocess.run([
                 'ffprobe', '-v', 'error', '-f', 'avi', '-protocol_whitelist', 'file',
@@ -73,7 +73,7 @@ class CareClips:
                     or abs(duration - span_us / 1_000_000) > .375
                     or streams[0] != dict(codec_name='mjpeg', codec_type='video',
                                           width=640, height=360, r_frame_rate='8/1')):
-                raise CareError(422, '录像格式或时长不符合采集板配置。')
+                raise CareError(422, 'The recording format or duration does not match the camera board settings.')
             subprocess.run([
                 'ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-f', 'avi',
                 '-protocol_whitelist', 'file', '-threads', '1', '-i', str(source),
@@ -82,12 +82,12 @@ class CareClips:
                 '-fs', str(MAX_PLAYBACK), '-f', 'mp4', str(destination),
             ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=15)
         except (subprocess.CalledProcessError, KeyError, ValueError, TypeError) as error:
-            raise CareError(422, '录像无法解码。') from error
+            raise CareError(422, 'Could not decode the recording.') from error
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise CareError(503, '录像转换暂不可用。') from error
+            raise CareError(503, 'Recording conversion is temporarily unavailable.') from error
         size = destination.stat().st_size
         if not 0 < size < MAX_PLAYBACK:
-            raise CareError(422, '回放录像大小超出限制。')
+            raise CareError(422, 'The playback file exceeds the size limit.')
         with destination.open('rb') as video:
             os.fsync(video.fileno())
 
@@ -98,9 +98,9 @@ class CareClips:
         if (not first <= start_us <= end_us <= last
                 or (complete and (anchor <= WINDOW_US or start_us - first > FRAME_TOLERANCE_US
                                  or last - end_us > FRAME_TOLERANCE_US))):
-            raise CareError(422, '录像时间范围与事件不一致。')
+            raise CareError(422, 'The recording time range does not match the event.')
         if not self.upload_lock.acquire(blocking=False):
-            raise CareError(503, '正在处理另一条录像，请稍后重试。')
+            raise CareError(503, 'Another recording is being processed. Try again shortly.')
         try:
             with tempfile.TemporaryDirectory(prefix='incoming-', dir=self.root) as directory:
                 source = Path(directory) / 'source.avi'
@@ -112,7 +112,7 @@ class CareClips:
                     supplied = (complete, start_us, end_us, digest)
                     saved = (clip['complete'], clip['start_us'], clip['end_us'], clip['digest'])
                     if supplied != saved:
-                        raise CareError(409, '此事件已有不同的录像。')
+                        raise CareError(409, 'This event already has a different recording.')
                     if target.is_file():
                         return 200
                 self.convert(source, destination, end_us - start_us)
@@ -130,8 +130,8 @@ class CareClips:
 
     def playback(self, event_id):
         if self.store.clip(event_id)['status'] != 'ready':
-            raise CareError(404, '录像尚不可播放。')
+            raise CareError(404, 'The recording is not ready to play.')
         try:
             return self.path(event_id).open('rb')
         except FileNotFoundError as error:
-            raise CareError(404, '录像暂不可用。') from error
+            raise CareError(404, 'The recording is temporarily unavailable.') from error

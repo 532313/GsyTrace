@@ -51,7 +51,7 @@ async function main() {
     const origin = await waitForHub(server);
     browser = await chromium.launch({ channel: process.env.CARE_BROWSER_CHANNEL || undefined });
     const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true,
-      hasTouch: true, deviceScaleFactor: 2 });
+      hasTouch: true, deviceScaleFactor: 2, locale: 'zh-CN' });
     const pageErrors = [];
     page.on('pageerror', error => pageErrors.push(error.message));
 
@@ -69,9 +69,15 @@ async function main() {
     }
 
     await page.goto(origin + '/care');
-    await page.locator('input[type=password]').fill(familyToken);
-    await page.getByRole('button', { name: '连接', exact: true }).click();
-    const empty = page.getByText('暂无待接手提醒', { exact: false });
+    assert.equal(await page.locator('html').getAttribute('lang'), 'en');
+    const pairingCode = page.getByLabel('Caregiver pairing code');
+    const connect = page.getByRole('button', { name: 'Connect', exact: true });
+    await pairingCode.fill('wrong-pairing-code');
+    await connect.click();
+    await page.getByText('Please re-enter the caregiver pairing code.').waitFor();
+    await pairingCode.fill(familyToken);
+    await connect.click();
+    const empty = page.getByText('No alerts awaiting a response', { exact: true });
     await empty.waitFor();
     inject(30);
     const cancelled = await board();
@@ -82,16 +88,18 @@ async function main() {
       response.url() === origin + '/api/care/family' && response.request().method() === 'GET');
     assert.deepEqual((await polled.json()).events, []);
     await empty.waitFor();
-    assert.equal(await page.getByRole('button', { name: '我来处理' }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'I’ll respond' }).count(), 0);
     console.log('PASS resident cancellation before notification');
 
     inject(2);
     const pending = await board();
     assert.equal(pending.state, 'pending');
-    const accept = page.getByRole('button', { name: '我来处理', exact: true });
+    const accept = page.getByRole('button', { name: 'I’ll respond', exact: true });
     await accept.waitFor({ timeout: 15000 });
     assert.equal((await board()).state, 'notified');
-    await page.getByText('测试事件', { exact: false }).first().waitFor();
+    await page.getByRole('heading', { name: 'Test alert', exact: true }).waitFor();
+    const eventTime = await page.locator('time').textContent();
+    assert.equal(eventTime, await page.evaluate(ts => new Date(ts).toLocaleString('en'), pending.created_ms));
     // A disconnected caregiver must never create a receipt. Keep the real Hub online.
     await page.context().setOffline(true);
     const failedClick = page.waitForEvent('requestfailed', request =>
@@ -101,7 +109,7 @@ async function main() {
     assert.equal((await board()).state, 'notified');
     await page.context().setOffline(false);
     await accept.click();
-    await page.getByText('已接手', { exact: false }).first().waitFor();
+    await page.getByText('Living room · Acknowledged', { exact: true }).waitFor();
     const acknowledged = await board();
     assert.equal(acknowledged.id, pending.id);
     assert.equal(acknowledged.state, 'acknowledged');

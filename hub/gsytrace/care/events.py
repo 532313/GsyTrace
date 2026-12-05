@@ -145,7 +145,7 @@ class CareStore:
     def find(conn, event_id):
         row = conn.execute("SELECT * FROM care_events WHERE id=?", (event_id,)).fetchone()
         if row is None:
-            raise CareError(404, "找不到这条事件。")
+            raise CareError(404, "The alert could not be found.")
         return row
 
     def board(self, clock_sample=None):
@@ -179,7 +179,7 @@ class CareStore:
         clip = conn.execute("""SELECT care_clips.* FROM care_clips JOIN care_events USING(id)
                                WHERE id=? AND state IN ('notified','acknowledged')""", (event_id,)).fetchone()
         if clip is None or (scope is not None and (clip['boot_id'], clip['stream_id']) != scope):
-            raise CareError(404, "找不到可用的事件片段。")
+            raise CareError(404, "No recording is available for this event.")
         return clip
 
     def clip(self, event_id, scope=None):
@@ -215,14 +215,14 @@ class CareStore:
         with self.transaction() as (conn, now):
             row = self.find(conn, event_id)
             if row['source'] == 'absence' and action != 'ack':
-                raise CareError(403, "无权执行此操作。")
+                raise CareError(403, "This action is not allowed.")
             if row['state'] == expected:
                 conn.execute("UPDATE care_events SET state=?, updated_ms=? WHERE id=?",
                              (target, now, event_id))
                 row = self.find(conn, event_id)
             if row['state'] == target or (action == 'help' and row['state'] == 'acknowledged'):
                 return self.present(row, now)
-        raise CareError(409, "事件状态已更新，请刷新。")
+        raise CareError(409, "The alert state changed. Refresh and try again.")
 
     def expire(self):
         with self.transaction():
