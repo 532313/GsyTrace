@@ -1,14 +1,12 @@
-"""Advance camera observations and evaluate only the resulting alert candidates."""
+"""Track camera absence and confirm completed episodes with the local language model."""
 import sqlite3
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
-from typing import Optional
 from uuid import uuid4
 
 from gsytrace.care.presence import Evidence, PresenceWindow
-from gsytrace.care.semantics import Label, classify
+from gsytrace.care.semantics import verify_empty
 
 
 ABSENCE_ANNOTATION = (
@@ -16,41 +14,22 @@ ABSENCE_ANNOTATION = (
 )
 
 
-@dataclass(frozen=True)
-class FallCandidate:
-    boot_id: str
-    stream_id: str
-    frame_us: int
-    annotation: str
-    captured_ms: Optional[int] = None
-    received_ms: Optional[int] = None
-    inferred_ms: Optional[int] = None
-    low_since_us: Optional[int] = None
-    last_upright_us: Optional[int] = None
-    source: Optional[str] = None
-    received_at: float = 0
-    evidence_reason: Optional[str] = None
-
-
 class CareMonitor:
-    """Own one pending inference per alert type. The provider must bound each call."""
+    """Own one pending absence query. The provider must bound each call."""
 
-    def __init__(self, store, generate, confirm_fall, *, presence=None, clock=time.monotonic):
+    def __init__(self, store, generate, *, presence=None, clock=time.monotonic):
         self.store = store
         self.generate = generate
-        self.confirm_fall = confirm_fall
         self.presence = presence if presence is not None else PresenceWindow()
         self.clock = clock
         self.condition = threading.Condition()
         self.identity = None
-        self.stream_epoch = 0
         self.absence_epoch = 0
         self.last_observation = None
         self.reported_absence = store.absence_open()
         self.attempted_absence = False
         self.next_absence_attempt = 0
         self.pending_clear = False
-        self.pending_fall = self.verifying_fall = None
         self.pending_absence = None
         self.closed = False
         self.warmup = getattr(generate, 'warmup', None)
@@ -66,8 +45,6 @@ class CareMonitor:
 
     def change_stream(self, identity):
         self.identity = identity
-        self.stream_epoch += 1
-        self.pending_fall = None
         self.presence.reset()
         self.invalidate_absence()
 
@@ -80,27 +57,13 @@ class CareMonitor:
         with self.condition:
             return self.ready and not self.closed
 
-    def verifying_camera_fall(self, max_age_s):
-        with self.condition:
-            now = self.clock()
-            return not self.closed and any(
-                task is not None and task[0] == self.stream_epoch
-                and task[1].source == 'camera' and now - task[1].received_at <= max_age_s
-                for task in (self.pending_fall, self.verifying_fall)
-            )
-
-    def observe(self, boot_id, stream_id, evidence, monotonic_s, wall_s, *,
-                fall=None, count_absence=True):
+    def observe(self, boot_id, stream_id, evidence, monotonic_s, wall_s, *, count_absence=True):
         identity = (boot_id, stream_id)
-        if fall is not None and (fall.boot_id, fall.stream_id) != identity:
-            raise ValueError('fall candidate belongs to a different camera stream')
         with self.condition:
             if self.closed:
                 return
             if self.identity != identity:
                 self.change_stream(identity)
-            if fall is not None:
-                self.pending_fall = self.stream_epoch, fall
             if not count_absence:
                 evidence = Evidence.UNKNOWN
             self.last_observation = self.clock()
@@ -117,35 +80,22 @@ class CareMonitor:
 
     def next_task(self):
         with self.condition:
-            available = self.condition.wait_for(lambda: self.closed or self.pending_fall is not None
-                                                or self.pending_clear or self.pending_absence is not None,
+            available = self.condition.wait_for(lambda: self.closed or self.pending_clear
+                                                or self.pending_absence is not None,
                                                 timeout=None if self.ready else 5)
             if self.closed:
                 return None
             if not available:
                 return 'warmup', None
-            if self.pending_fall is not None:
-                self.verifying_fall, self.pending_fall = self.pending_fall, None
-                return 'fall', self.verifying_fall
             if self.pending_clear:
                 self.pending_clear = False
                 return 'clear', None
             task, self.pending_absence = self.pending_absence, None
             return 'absence', task
 
-    def evaluate_fall(self, task):
-        epoch, candidate = task
-        if self.classify(candidate.annotation, Label.FALL) is not Label.FALL:
-            print('CARE_FALL_SEMANTIC_REJECTED', candidate.source, candidate.frame_us, flush=True)
-            return
-        with self.condition:
-            if self.closed or epoch != self.stream_epoch:
-                return
-        self.confirm_fall(candidate)
-
     def evaluate_absence(self, task):
         epoch, event_key = task
-        if self.classify(ABSENCE_ANNOTATION, Label.EMPTY) is not Label.EMPTY:
+        if not self.confirm_empty():
             return
         with self.condition:
             if (self.closed or epoch != self.absence_epoch
@@ -160,16 +110,16 @@ class CareMonitor:
                 self.reported_absence = False
             raise
 
-    def classify(self, annotation, expected):
+    def confirm_empty(self):
         try:
-            label = classify(annotation, self.generate, expected=expected)
+            confirmed = verify_empty(ABSENCE_ANNOTATION, self.generate)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
             with self.condition:
                 self.ready = self.warmup is None
             raise
         with self.condition:
             self.ready = True
-        return label
+        return confirmed
 
     def warm_model(self):
         if self.warmup is None:
@@ -190,13 +140,7 @@ class CareMonitor:
                 return
             kind, task = item
             try:
-                if kind == 'fall':
-                    try:
-                        self.evaluate_fall(task)
-                    finally:
-                        with self.condition:
-                            self.verifying_fall = None
-                elif kind == 'absence':
+                if kind == 'absence':
                     try:
                         self.evaluate_absence(task)
                     except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError):

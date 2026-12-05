@@ -36,3 +36,11 @@ journalctl -u gsytrace@playback.service -n 20 --no-pager
 PYTHONPATH=/opt/gsytrace/current/hub:/opt/gsytrace/current/vendor \
   python3 -B -m gsytrace.care.detect --video clip.mp4
 ```
+
+批量回放时，`replay_fall_detector.py` 读取清单中的 MP4、带时间戳的 JPEG 或姿态 JSONL。加 `--verify-care` 可以在临时数据库验证录像锚点、取消和家属接手回执。
+
+```sh
+PYTHONPATH=hub python3 -B tests/integration/care/replay_fall_detector.py manifest.json \
+  --pose /opt/gsytrace/edgefall-pose-runtime/gsy-pose \
+  --model /opt/gsytrace/edgefall-pose-runtime/model.rknn --verify-care
+```

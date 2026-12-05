@@ -11,7 +11,7 @@ struct Candidate {
     std::array<float, 4> box;
     float score;
     size_t head;
-    int cell, anchor;
+    int cell;
 };
 
 float sigmoid(float value)
@@ -63,14 +63,14 @@ bool scores_are_logits(const TensorView &scores)
 
 }
 
-Letterbox::Letterbox(int w, int h, bool raw_heads)
+Letterbox::Letterbox(int w, int h)
 {
     if (w < 1 || h < 1)
         throw std::invalid_argument("invalid image dimensions");
     const double ratio = double(side) / std::max(w, h);
-    // Match EdgeFallKit's nearest dimensions and retain the legacy integer fit.
-    width = std::clamp(raw_heads ? int(std::nearbyint(w * ratio)) : int(w * ratio), 1, side);
-    height = std::clamp(raw_heads ? int(std::nearbyint(h * ratio)) : int(h * ratio), 1, side);
+    // Match the nearest dimensions used by EdgeFallKit.
+    width = std::clamp(int(std::nearbyint(w * ratio)), 1, side);
+    height = std::clamp(int(std::nearbyint(h * ratio)), 1, side);
     left = (side - width) / 2;
     top = (side - height) / 2;
 }
@@ -80,35 +80,31 @@ float TensorView::at(int channel, int cell) const
     return channel_last ? data[cell * channels + channel] : data[channel * grid * grid + cell];
 }
 
-std::vector<Person> decode(const std::array<Head, grids.size()> &heads,
-                           const float *legacy_points, const Letterbox &box)
+std::vector<Person> decode(const std::array<Head, grids.size()> &heads, const Letterbox &box)
 {
     std::vector<Candidate> candidates;
-    const float threshold = legacy_points ? 0.25f : 0.35f;
-    int offset = 0;
     for (size_t level = 0; level < heads.size(); ++level) {
         const auto &head = heads[level];
         const int grid = grids[level], count = grid * grid, stride = side / grid;
-        const bool logits = legacy_points || scores_are_logits(head.scores);
+        const bool logits = scores_are_logits(head.scores);
         for (int cell = 0; cell < count; ++cell) {
             const float value = head.scores.at(0, cell);
             if (!std::isfinite(value))
                 throw std::runtime_error("nonfinite pose score");
             const float score = logits ? sigmoid(value) : value;
-            if (score < threshold)
+            if (score < 0.35f)
                 continue;
             const float x = cell % grid + 0.5f, y = cell / grid + 0.5f;
             Candidate candidate{{(x - distance(head.boxes, 0, cell)) * stride,
                                  (y - distance(head.boxes, 16, cell)) * stride,
                                  (x + distance(head.boxes, 32, cell)) * stride,
                                  (y + distance(head.boxes, 48, cell)) * stride},
-                                score, level, cell, offset + cell};
+                                score, level, cell};
             if (!std::all_of(candidate.box.begin(), candidate.box.end(),
                              [](float coordinate) { return std::isfinite(coordinate); }))
                 throw std::runtime_error("nonfinite pose box");
             candidates.push_back(candidate);
         }
-        offset += count;
     }
 
     std::stable_sort(candidates.begin(), candidates.end(),
@@ -123,30 +119,22 @@ std::vector<Person> decode(const std::array<Head, grids.size()> &heads,
                                         normalized(c.box[2], box.left, box.width),
                                         normalized(c.box[3], box.top, box.height)};
         // Padding has no corresponding position in the source image.
-        if (!legacy_points && (bbox[0] >= bbox[2] || bbox[1] >= bbox[3]))
+        if (bbox[0] >= bbox[2] || bbox[1] >= bbox[3])
             continue;
         kept.push_back(c);
         Person person{bbox, c.score, {}};
+        const int grid = grids[c.head], stride = side / grid;
+        const auto &points = heads[c.head].keypoints;
         for (int k = 0; k < joints; ++k) {
-            float x, y, confidence;
-            if (legacy_points) {
-                const float *values = legacy_points + (3 * k) * anchors + c.anchor;
-                x = values[0];
-                y = values[anchors];
-                confidence = values[2 * anchors];
-            } else {
-                const int grid = grids[c.head], stride = side / grid;
-                const auto &points = heads[c.head].keypoints;
-                // EdgeFallKit PR #3 uses the grid index with no half-cell shift.
-                x = (points.at(3 * k, c.cell) * 2.f + c.cell % grid) * stride;
-                y = (points.at(3 * k + 1, c.cell) * 2.f + c.cell / grid) * stride;
-                confidence = points.at(3 * k + 2, c.cell);
-            }
+            // EdgeFallKit PR #3 uses the grid index with no half-cell shift.
+            const float x = (points.at(3 * k, c.cell) * 2.f + c.cell % grid) * stride;
+            const float y = (points.at(3 * k + 1, c.cell) * 2.f + c.cell / grid) * stride;
+            const float confidence = points.at(3 * k + 2, c.cell);
             if (!std::isfinite(confidence))
                 throw std::runtime_error("nonfinite keypoint confidence");
             person.keypoints[k] = {normalized(x, box.left, box.width),
                                    normalized(y, box.top, box.height),
-                                   legacy_points ? std::clamp(confidence, 0.f, 1.f) : sigmoid(confidence)};
+                                   sigmoid(confidence)};
         }
         people.push_back(person);
     }

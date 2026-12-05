@@ -18,7 +18,6 @@ from gsytrace.care.edgefall.fall_core import (
     TemporalMLP,
     make_observation,
 )
-from gsytrace.care.sequence import CONFIRM_FRAMES, CONFIRM_MS
 
 MODEL = Path(__file__).with_name("edgefall") / "temporal-rk3576.npz"
 MODEL_SHA256 = "dadcb916135e7dec284fe51a49432573e5451ba9c921325df119fbd2e33ebd82"
@@ -26,6 +25,8 @@ MODEL_SIDE = 640
 MIN_SCORE = 0.35
 VISIBLE_SCORE = 0.50
 DWELL_KEYPOINT_SCORE = 0.45
+CONFIRM_MS = 400
+CONFIRM_FRAMES = 3
 MAX_DWELL_GAP_MS = 550
 
 

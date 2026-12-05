@@ -31,19 +31,18 @@ bool shape(const rknn_tensor_attr &attr, std::initializer_list<unsigned> dims)
 
 struct Outputs {
     rknn_context ctx;
-    unsigned count;
-    std::array<rknn_output, 9> tensors{};
+    std::array<rknn_output, output_count> tensors{};
 
-    Outputs(rknn_context context, unsigned output_count) : ctx(context), count(output_count)
+    explicit Outputs(rknn_context context) : ctx(context)
     {
-        for (unsigned i = 0; i < count; ++i) {
+        for (unsigned i = 0; i < output_count; ++i) {
             tensors[i].index = i;
             tensors[i].want_float = 1;
         }
-        check(rknn_outputs_get(ctx, count, tensors.data(), nullptr), "rknn_outputs_get");
+        check(rknn_outputs_get(ctx, output_count, tensors.data(), nullptr), "rknn_outputs_get");
     }
 
-    ~Outputs() { rknn_outputs_release(ctx, count, tensors.data()); }
+    ~Outputs() { rknn_outputs_release(ctx, output_count, tensors.data()); }
 
     const float *get(int index, size_t elements) const
     {
@@ -63,25 +62,11 @@ void Model::load(const char *path)
     check(rknn_init(&context, const_cast<char *>(path), 0, 0, nullptr), "rknn_init");
     rknn_input_output_num io{};
     check(rknn_query(context, RKNN_QUERY_IN_OUT_NUM, &io, sizeof(io)), "rknn_query I/O");
-    if (io.n_input != 1 || (io.n_output != 4 && io.n_output != 9))
-        throw std::runtime_error("expected one image and four legacy or nine raw pose outputs");
-    output_count = io.n_output;
+    if (io.n_input != 1 || io.n_output != output_count)
+        throw std::runtime_error("expected one image and nine raw YOLO11n-Pose outputs");
     const auto input = attributes(context, RKNN_QUERY_INPUT_ATTR, 0);
-    if (!shape(input, {1, side, side, 3}) && !(raw_heads() && shape(input, {1, 3, side, side})))
+    if (!shape(input, {1, side, side, 3}) && !shape(input, {1, 3, side, side}))
         throw std::runtime_error("unexpected RKNN pose input dimensions");
-
-    if (!raw_heads()) {
-        for (unsigned i = 0; i < grids.size(); ++i) {
-            const unsigned grid = grids[i];
-            const auto attr = attributes(context, RKNN_QUERY_OUTPUT_ATTR, i);
-            if (attr.fmt != RKNN_TENSOR_NCHW || !shape(attr, {1, 65, grid, grid}))
-                throw std::runtime_error("unexpected legacy RKNN detection dimensions");
-        }
-        const auto points = attributes(context, RKNN_QUERY_OUTPUT_ATTR, 3);
-        if (points.fmt != RKNN_TENSOR_NCHW || !shape(points, {1, joints, 3, anchors}))
-            throw std::runtime_error("unexpected legacy RKNN keypoint dimensions");
-        return;
-    }
 
     for (unsigned i = 0; i < output_count; ++i) {
         const auto attr = attributes(context, RKNN_QUERY_OUTPUT_ATTR, i);
@@ -115,24 +100,18 @@ void Model::infer(uint8_t *rgb, const Letterbox &box, std::ostream &stream)
     input.size = side * side * 3;
     check(rknn_inputs_set(context, 1, &input), "rknn_inputs_set");
     check(rknn_run(context, nullptr), "rknn_run");
-    Outputs out(context, output_count);
+    Outputs out(context);
 
     std::array<Head, grids.size()> heads{};
     for (unsigned level = 0; level < grids.size(); ++level) {
         const int grid = grids[level], cells = grid * grid;
-        if (raw_heads()) {
-            const auto &indices = head_indices[level];
-            const auto view = [&](int index, int channels) -> TensorView {
-                return {out.get(index, cells * channels), grid, channels, output_channel_last[index]};
-            };
-            heads[level] = {view(indices.boxes, 64), view(indices.scores, 1), view(indices.keypoints, 51)};
-        } else {
-            const float *combined = out.get(level, 65 * cells);
-            heads[level] = {{combined, grid, 64, false}, {combined + 64 * cells, grid, 1, false}, {}};
-        }
+        const auto &indices = head_indices[level];
+        const auto view = [&](int index, int channels) -> TensorView {
+            return {out.get(index, cells * channels), grid, channels, output_channel_last[index]};
+        };
+        heads[level] = {view(indices.boxes, 64), view(indices.scores, 1), view(indices.keypoints, 51)};
     }
-    const float *legacy_points = raw_heads() ? nullptr : out.get(3, joints * 3 * anchors);
-    const auto people = decode(heads, legacy_points, box);
+    const auto people = decode(heads, box);
     stream << '[';
     for (size_t n = 0; n < people.size(); ++n) {
         const auto &person = people[n];

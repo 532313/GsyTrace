@@ -8,11 +8,10 @@ namespace pose {
 constexpr int side = 640;
 constexpr int joints = 17;
 constexpr std::array<int, 3> grids{80, 40, 20};
-constexpr int anchors = 8400;
 
 struct Letterbox {
     int width, height, left, top;
-    Letterbox(int source_width, int source_height, bool raw_heads = false);
+    Letterbox(int source_width, int source_height);
 };
 
 struct TensorView {
@@ -32,7 +31,6 @@ struct Person {
     std::array<std::array<float, 3>, joints> keypoints;
 };
 
-std::vector<Person> decode(const std::array<Head, grids.size()> &heads,
-                           const float *legacy_points, const Letterbox &box);
+std::vector<Person> decode(const std::array<Head, grids.size()> &heads, const Letterbox &box);
 
 }

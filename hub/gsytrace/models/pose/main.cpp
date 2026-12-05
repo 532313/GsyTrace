@@ -62,12 +62,12 @@ struct Decoder {
         codec->thread_count=2;
         check(avcodec_open2(codec,decoder,nullptr),"open decoder");
     }
-    void rgb(const pose::Letterbox &box, std::vector<uint8_t> &buffer, bool raw_heads) {
+    void rgb(const pose::Letterbox &box, std::vector<uint8_t> &buffer) {
         scale=sws_getCachedContext(scale,frame->width,frame->height,static_cast<AVPixelFormat>(frame->format),
                                   box.width,box.height,AV_PIX_FMT_RGB24,
-                                  raw_heads ? SWS_BILINEAR : SWS_AREA,nullptr,nullptr,nullptr);
+                                  SWS_BILINEAR,nullptr,nullptr,nullptr);
         if (!scale) throw std::runtime_error("cannot scale video frame");
-        std::fill(buffer.begin(),buffer.end(),raw_heads ? 114 : 56);
+        std::fill(buffer.begin(),buffer.end(),114);
         uint8_t *dest[] = {buffer.data()+(box.top*pose::side+box.left)*3,nullptr,nullptr,nullptr};
         int stride[] = {pose::side*3,0,0,0};
         if (sws_scale(scale,frame->data,frame->linesize,0,frame->height,dest,stride)!=box.height)
@@ -134,8 +134,8 @@ void stream_jpegs(const char *model_path)
         av_packet_unref(video.packet);
         check(avcodec_receive_frame(video.codec, video.frame), "decode JPEG");
         auto &f = *video.frame;
-        pose::Letterbox box(f.width, f.height, model.raw_heads());
-        video.rgb(box, rgb, model.raw_heads());
+        pose::Letterbox box(f.width, f.height);
+        video.rgb(box, rgb);
         std::ostringstream row;
         row << std::fixed << std::setprecision(5) << "{\"width\":" << f.width
             << ",\"height\":" << f.height << ",\"usable_scene\":" << (usable_scene(box, rgb) ? "true" : "false")
@@ -173,8 +173,8 @@ void run(const char *model_path,const char *video_path,int fps)
             previous = elapsed_pts;
             if (av_compare_ts(elapsed_pts, source_time, next_sample, sample_time) < 0) continue;
             const int64_t ms = av_rescale_q(elapsed_pts, source_time, {1, 1000});
-            pose::Letterbox box(f.width,f.height,model.raw_heads());
-            video.rgb(box,rgb,model.raw_heads());
+            pose::Letterbox box(f.width,f.height);
+            video.rgb(box,rgb);
             std::ostringstream row;
             row << std::fixed << std::setprecision(5)
                 << "{\"t_ms\":" << ms << ",\"width\":" << f.width << ",\"height\":" << f.height << ",\"people\":";

@@ -1,10 +1,9 @@
-"""Compare the legacy and EdgeFallKit decisions using labeled pose traces.
+"""Replay and score the EdgeFallKit detector on labeled samples.
 
 Pass a JSON manifest with a `cases` array. Each case needs a unique
 `name`, a `label` of "fall" or "activity", and `pose_trace` (worker JSONL),
 `video`, or `jpeg_index` (path to the timestamped frames.tsv from replay).
-The last two formats require --pose and --model. An optional
-`baseline_pose_trace` supplies a separately recorded frontend result.
+The last two formats require --pose and --model.
 `onset_ms` comes from an independent annotation when available.
 Relative paths are interpreted from the manifest directory.
 """
@@ -22,7 +21,6 @@ from uuid import uuid4
 
 from gsytrace.care.edgefall_detector import EdgeFallDetector
 from gsytrace.care.events import CareStore
-from gsytrace.care.sequence import FallSequence
 from gsytrace.care.stream import ContinuousCare, PosePipe
 
 
@@ -30,19 +28,19 @@ ORIGIN_US = 60_000_000
 WALL_ORIGIN = 1_700_000_000
 
 
-def parse_frames(content, *, boxes_required):
+def parse_frames(content):
     frames = [json.loads(line) for line in content.splitlines() if line.strip()]
     if not frames:
         raise ValueError('empty pose trace')
     stamps = [round(frame['t_ms'] * 1000) for frame in frames]
     if stamps[0] < 0 or any(b // 1000 <= a // 1000 for a, b in zip(stamps, stamps[1:])):
         raise ValueError('expected nonnegative, strictly increasing millisecond frame times')
-    if boxes_required and any('bbox' not in person for frame in frames for person in frame['people']):
+    if any('bbox' not in person for frame in frames for person in frame['people']):
         raise ValueError('EdgeFallKit replay requires the native detector bounding boxes')
     return [dict(frame, t_ms=stamp // 1000) for frame, stamp in zip(frames, stamps)], stamps
 
 
-def read_case(directory, case, args, *, allow_old=False):
+def read_case(directory, case, args):
     if 'pose_trace' in case:
         content = (directory / case['pose_trace']).read_bytes()
     elif 'video' in case and args.pose and args.model:
@@ -64,37 +62,26 @@ def read_case(directory, case, args, *, allow_old=False):
         content = '\n'.join(results).encode()
     else:
         raise ValueError('provide pose_trace or input media with --pose and --model')
-    frames, stamps = parse_frames(content, boxes_required=not allow_old)
+    frames, stamps = parse_frames(content)
     return frames, stamps, hashlib.sha256(content).hexdigest()
 
 
-def compare(frames, baseline_frames, onset_ms):
-    sequence = FallSequence()
-    old_times = []
-    for frame in baseline_frames:
-        sequence.observe(frame)
-        if sequence.confirmed is not None:
-            old_times.append(sequence.confirmed)
-            sequence = FallSequence()
-    old = {'event_times_ms': old_times, 'submitted_frames': len(baseline_frames)}
-
+def replay(frames, onset_ms):
     detector = EdgeFallDetector()
-    new_times = []
+    times = []
     processing_ms = []
     for frame in frames:
         started = time.perf_counter_ns()
         observed = detector.observe(frame)
         processing_ms.append((time.perf_counter_ns() - started) / 1_000_000)
-        new_times.extend(candidate.observed_at_ms for candidate in observed.falls)
-    new = {'event_times_ms': new_times, 'submitted_frames': len(frames),
-           'detector_cpu_ms_p50': round(median(processing_ms), 3)}
+        times.extend(candidate.observed_at_ms for candidate in observed.falls)
+    result = {'event_times_ms': times, 'submitted_frames': len(frames),
+              'detector_cpu_ms_p50': round(median(processing_ms), 3)}
     if onset_ms is not None:
-        for result in (old, new):
-            first_valid = next((t for t in result['event_times_ms'] if t >= onset_ms - 500), None)
-            result['from_onset_ms'] = first_valid - onset_ms if first_valid is not None else None
-            result['early_events'] = sum(t < onset_ms - 500 for t in result['event_times_ms'])
-    return old, new
-
+        first_valid = next((stamp for stamp in times if stamp >= onset_ms - 500), None)
+        result['from_onset_ms'] = first_valid - onset_ms if first_valid is not None else None
+        result['early_events'] = sum(stamp < onset_ms - 500 for stamp in times)
+    return result
 
 class ReplayPose:
     """Feed precomputed pose observations through the real live service."""
@@ -130,7 +117,7 @@ def require_processed(live, expected, capture_us):
     raise TimeoutError(f'Hub did not process capture at {capture_us} us')
 
 
-def verify_care(frames, stamps, new_times, *, cancel):
+def verify_care(frames, stamps, event_times, *, cancel):
     clock = ReplayClock()
     boot, stream = str(uuid4()), str(uuid4())
     with tempfile.TemporaryDirectory(prefix='gsytrace-edgefall-replay-') as tmp:
@@ -152,12 +139,12 @@ def verify_care(frames, stamps, new_times, *, cancel):
             live.close()
 
         event = store.board()
-        if not new_times:
+        if not event_times:
             if event is not None or store.family():
                 raise RuntimeError('a noncandidate produced a Hub event')
             return {'event': False, 'processed': status['processed']}
 
-        capture_us = ORIGIN_US + next(stamp for stamp in stamps if stamp // 1000 == new_times[0])
+        capture_us = ORIGIN_US + next(stamp for stamp in stamps if stamp // 1000 == event_times[0])
         if (event is None or event['source'] != 'fall' or status['last_event'] is None or
                 status['last_event']['frame_us'] != capture_us):
             raise RuntimeError('the Hub did not preserve the fall event and source timestamp')
@@ -225,35 +212,27 @@ def main():
         args.model = args.model.resolve()
     directory = args.manifest.resolve().parent
     cases = []
-    totals = {name: dict.fromkeys(('tp', 'fn', 'tn', 'fp', 'early_alert_clips'), 0)
-              for name in ('legacy', 'edgefall')}
+    totals = dict.fromkeys(('tp', 'fn', 'tn', 'fp', 'early_alert_clips'), 0)
     try:
         manifest = load_manifest(args.manifest)
         for case in manifest:
             frames, stamps, candidate_sha = read_case(directory, case, args)
-            baseline_frames, baseline_sha = frames, candidate_sha
-            if 'baseline_pose_trace' in case:
-                baseline_frames, _, baseline_sha = read_case(directory, {
-                    'pose_trace': case['baseline_pose_trace'],
-                }, args, allow_old=True)
             onset_ms = case.get('onset_ms')
-            old, new = compare(frames, baseline_frames, onset_ms)
-            for label, result in (('legacy', old), ('edgefall', new)):
-                score(totals[label], result, case['label'] == 'fall', onset_ms)
+            result = replay(frames, onset_ms)
+            score(totals, result, case['label'] == 'fall', onset_ms)
             item = {'name': case['name'], 'label': case['label'], 'onset_ms': onset_ms,
-                    'same_pose_input': baseline_sha == candidate_sha, 'legacy_pose_sha256': baseline_sha,
-                    'edgefall_pose_sha256': candidate_sha, 'legacy': old, 'edgefall': new}
+                    'edgefall_pose_sha256': candidate_sha, 'edgefall': result}
             if args.verify_care:
+                times = result['event_times_ms']
                 with redirect_stdout(sys.stderr):
-                    item['care_ack'] = verify_care(frames, stamps, new['event_times_ms'], cancel=False)
+                    item['care_ack'] = verify_care(frames, stamps, times, cancel=False)
                     if item['care_ack']['event']:
-                        item['care_cancel'] = verify_care(frames, stamps, new['event_times_ms'], cancel=True)
+                        item['care_cancel'] = verify_care(frames, stamps, times, cancel=True)
             cases.append(item)
     except (KeyError, OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         parser.exit(2, f'replay failed: {error}\n')
-    print(json.dumps({'cases': cases, 'summary': totals}, indent=2))
-    summary = totals['edgefall']
-    return int(args.require_match and bool(summary['fn'] or summary['fp'] or summary['early_alert_clips']))
+    print(json.dumps({'cases': cases, 'summary': {'edgefall': totals}}, indent=2))
+    return int(args.require_match and bool(totals['fn'] or totals['fp'] or totals['early_alert_clips']))
 
 
 if __name__ == '__main__':
