@@ -267,7 +267,7 @@ int main(int argc, char **argv)
     struct care_record *record = NULL;
     if (!test) {
         record = care_record_start(getenv("GSY_CARE_HUB_URL"), authorization, boot_id, stream_id,
-                                   "/mnt/sdcard", CARE_WIDTH, CARE_HEIGHT, CARE_STREAM_FPS);
+                                   "/mnt/sdcard", CARE_WIDTH, CARE_HEIGHT, CARE_RECORD_FPS);
         if (!record)
             fprintf(stderr, "CARE_CLIP history could not be started\n");
     }

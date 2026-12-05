@@ -9,17 +9,23 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 
 from gsytrace.care.events import CareError
 from gsytrace.care.monitor import CareMonitor, FallCandidate
 from gsytrace.care.presence import Evidence
-from gsytrace.care.sequence import FallSequence
 
 MAX_JPEG = 512 * 1024
 MAX_AGE_MS = 1500
 HEARTBEAT_TIMEOUT_S = 15
 CLOCK_WINDOW_S = 60
 MAX_CANDIDATE_AGE_S = 8
+POSE_RUNTIME = Path('/opt/gsytrace/edgefall-pose-runtime')
+
+
+def pose_paths():
+    return (os.environ.get('GSY_EDGEFALL_POSE', str(POSE_RUNTIME / 'gsy-pose')),
+            os.environ.get('GSY_EDGEFALL_MODEL', str(POSE_RUNTIME / 'model.rknn')))
 
 
 def presence_evidence(result):
@@ -31,12 +37,13 @@ def presence_evidence(result):
     return Evidence.EMPTY
 
 
-def pose_monitor_status(sequence, evidence):
-    if evidence is Evidence.PRESENT and not sequence.weak:
-        if sequence.low_since is not None:
+def pose_monitor_status(observation, evidence):
+    if evidence is Evidence.PRESENT:
+        if observation.low:
             return 'low'
-        # A reference updated on this frame means the subject is still standing.
-        if sequence.reference is not None and sequence.reference[0] == sequence.last_t:
+        if observation.verifying:
+            return 'verifying'
+        if observation.standing:
             return 'standing'
     return evidence.value
 
@@ -91,8 +98,13 @@ class Frame:
 
 
 class ContinuousCare:
-    def __init__(self, store, infer, timeout=20, *, monotonic=elapsed_time, generate=None, presence=None):
+    def __init__(self, store, infer, timeout=20, *, monotonic=elapsed_time, generate=None,
+                 presence=None, detector_factory=None):
         self.store, self.infer, self.timeout = store, infer, timeout
+        if detector_factory is None:
+            from gsytrace.care.edgefall_detector import EdgeFallDetector
+            detector_factory = EdgeFallDetector
+        detector = detector_factory()
         self.monotonic = monotonic
         self.condition = threading.Condition()
         self.anchor = self.stream = self.latest = None
@@ -108,7 +120,7 @@ class ContinuousCare:
                           fall_candidates=0, last_fall_candidate=None, last_event=None)
         self.monitor = (CareMonitor(store, generate, self.confirm_fall, presence=presence, clock=monotonic)
                         if generate is not None else None)
-        self.thread = threading.Thread(target=self.run, name='care-pose', daemon=True)
+        self.thread = threading.Thread(target=self.run, args=(detector,), name='care-pose', daemon=True)
         self.thread.start()
 
     @classmethod
@@ -117,7 +129,10 @@ class ContinuousCare:
         if os.environ.get('GSY_CARE_SEMANTICS') == '1':
             from gsytrace.care.qwen import QwenPipe
             generate = QwenPipe.from_environment()
-        return cls(store, PosePipe(os.environ['GSY_CARE_POSE'], os.environ['GSY_CARE_MODEL']), generate=generate)
+        executable, model = pose_paths()
+        if not os.access(executable, os.X_OK) or not Path(model).is_file():
+            raise ValueError('install the EdgeFallKit RK3576 pose runtime before enabling continuous care')
+        return cls(store, PosePipe(executable, model), generate=generate)
 
     def note_clock(self, boot, us):
         with self.condition:
@@ -173,15 +188,13 @@ class ContinuousCare:
 
     def online(self):
         with self.condition:
-            return (self.last_ok is not None and self.monotonic() - self.last_ok < 3
-                    and (self.monitor is None or self.monitor.online()))
+            return self.last_ok is not None and self.monotonic() - self.last_ok < 3
 
     def board_status(self):
         with self.condition:
             result = {'monitor_online': self.online()}
             if result['monitor_online'] and self.observed_status is not None:
-                verifying = self.monitor is not None and self.monitor.verifying_camera_fall(MAX_CANDIDATE_AGE_S)
-                result['monitor_status'] = 'verifying' if verifying else self.observed_status
+                result['monitor_status'] = self.observed_status
             return result
 
     def status(self):
@@ -196,7 +209,7 @@ class ContinuousCare:
                     or self.monotonic() - candidate.received_at > MAX_CANDIDATE_AGE_S):
                 return
             capture = None
-            if self.monitor is not None and candidate.source == 'camera':
+            if candidate.source == 'camera':
                 capture = (candidate.boot_id, candidate.stream_id, candidate.frame_us)
             event = self.store.create('fall', self.timeout, only_if_idle=True, capture=capture,
                 event_key=f'live:{candidate.boot_id}:{candidate.stream_id}:{candidate.frame_us}')
@@ -211,9 +224,8 @@ class ContinuousCare:
             self.stats['last_event'] = record
             print('CARE_LIVE_EVENT', json.dumps(record), flush=True)
 
-    def run(self):
-        sequence = FallSequence()
-        identity = previous_arrival = None
+    def run(self, detector):
+        identity = previous_arrival = previous_source = None
         try:
             while True:
                 with self.condition:
@@ -232,44 +244,39 @@ class ContinuousCare:
                             self.stats['dropped'] += 1
                             identity = None
                             continue
-                        if (identity != current or previous_arrival is None or
+                        if (identity != current or previous_arrival is None or previous_source != frame.source or
                                 frame.received_at - previous_arrival > HEARTBEAT_TIMEOUT_S):
-                            sequence = FallSequence()
+                            detector.reset()
                             identity = current
                         previous_arrival = frame.received_at
+                        previous_source = frame.source
                         result['t_ms'] = frame.us // 1000
-                        sequence.observe(result)
-                        evidence = Evidence.UNKNOWN
-                        if frame.source == 'camera':
-                            evidence = Evidence.PRESENT if sequence.confirmed is not None else presence_evidence(result)
-                            self.observed_status = pose_monitor_status(sequence, evidence)
-                        else:
-                            self.observed_status = None
+                        observation = detector.observe(result)
+                        evidence = presence_evidence(result) if frame.source == 'camera' else Evidence.UNKNOWN
+                        self.observed_status = (pose_monitor_status(observation, evidence)
+                                                if frame.source == 'camera' else None)
                         inferred = int(self.store.clock() * 1000)
                         self.last_ok = now
                         self.stats.update(processed=self.stats['processed'] + 1, last_frame_us=frame.us,
                                           last_captured_ms=frame.captured_ms, last_stream_id=frame.stream,
                                           last_source=frame.source, last_received_ms=frame.received_ms,
                                           last_inferred_ms=inferred)
-                        candidate = None
-                        if sequence.confirmed is not None:
-                            annotation = '一人站立时突然失去平衡，迅速摔到地面附近。'
-                            candidate = FallCandidate(frame.boot, frame.stream, frame.us, annotation,
+                        for fall in observation.falls:
+                            upright_us = None if fall.last_upright_ms is None else fall.last_upright_ms * 1000
+                            candidate = FallCandidate(frame.boot, frame.stream, frame.us, '',
                                 captured_ms=frame.captured_ms, received_ms=frame.received_ms, inferred_ms=inferred,
-                                low_since_us=sequence.low_since * 1000, last_upright_us=sequence.reference[0] * 1000,
+                                low_since_us=fall.low_since_ms * 1000, last_upright_us=upright_us,
                                 source=frame.source, received_at=frame.received_at,
-                                evidence_reason=sequence.confirmation_reason)
+                                evidence_reason='edgefallkit')
                             self.stats['fall_candidates'] += 1
-                            motion = dict(frame_us=frame.us, source=frame.source, reason=sequence.confirmation_reason)
+                            motion = dict(frame_us=frame.us, source=frame.source, reason='edgefallkit',
+                                          track_id=fall.track_id)
                             self.stats['last_fall_candidate'] = motion
                             print('CARE_FALL_CANDIDATE', json.dumps(motion), flush=True)
-                            # Fresh standing evidence is required for the next fall.
-                            sequence = FallSequence()
+                            self.confirm_fall(candidate)
                         if self.monitor is not None:
                             self.monitor.observe(*current, evidence, frame.us / 1e6, self.store.clock(),
-                                                 fall=candidate, count_absence=frame.source == 'camera')
-                        elif candidate is not None:
-                            self.confirm_fall(candidate)
+                                                 count_absence=frame.source == 'camera')
                 except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as error:
                     self.infer.close()
                     identity = None

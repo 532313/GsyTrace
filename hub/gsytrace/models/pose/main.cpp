@@ -3,6 +3,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/mathematics.h>
 #include <libswscale/swscale.h>
 }
 #include <algorithm>
@@ -48,7 +49,11 @@ struct Decoder {
         av_dict_free(&options);
         check(rc,"open MP4");
         check(avformat_find_stream_info(container,nullptr),"read streams");
+#if LIBAVFORMAT_VERSION_MAJOR < 59
+        AVCodec *decoder = nullptr;
+#else
         const AVCodec *decoder = nullptr;
+#endif
         stream = av_find_best_stream(container,AVMEDIA_TYPE_VIDEO,-1,-1,&decoder,0);
         check(stream,"find video");
         codec = avcodec_alloc_context3(decoder);
@@ -57,11 +62,12 @@ struct Decoder {
         codec->thread_count=2;
         check(avcodec_open2(codec,decoder,nullptr),"open decoder");
     }
-    void rgb(const pose::Letterbox &box, std::vector<uint8_t> &buffer) {
+    void rgb(const pose::Letterbox &box, std::vector<uint8_t> &buffer, bool raw_heads) {
         scale=sws_getCachedContext(scale,frame->width,frame->height,static_cast<AVPixelFormat>(frame->format),
-                                  box.width,box.height,AV_PIX_FMT_RGB24,SWS_AREA,nullptr,nullptr,nullptr);
+                                  box.width,box.height,AV_PIX_FMT_RGB24,
+                                  raw_heads ? SWS_BILINEAR : SWS_AREA,nullptr,nullptr,nullptr);
         if (!scale) throw std::runtime_error("cannot scale video frame");
-        std::fill(buffer.begin(),buffer.end(),56);
+        std::fill(buffer.begin(),buffer.end(),raw_heads ? 114 : 56);
         uint8_t *dest[] = {buffer.data()+(box.top*pose::side+box.left)*3,nullptr,nullptr,nullptr};
         int stride[] = {pose::side*3,0,0,0};
         if (sws_scale(scale,frame->data,frame->linesize,0,frame->height,dest,stride)!=box.height)
@@ -128,8 +134,8 @@ void stream_jpegs(const char *model_path)
         av_packet_unref(video.packet);
         check(avcodec_receive_frame(video.codec, video.frame), "decode JPEG");
         auto &f = *video.frame;
-        pose::Letterbox box(f.width, f.height);
-        video.rgb(box, rgb);
+        pose::Letterbox box(f.width, f.height, model.raw_heads());
+        video.rgb(box, rgb, model.raw_heads());
         std::ostringstream row;
         row << std::fixed << std::setprecision(5) << "{\"width\":" << f.width
             << ",\"height\":" << f.height << ",\"usable_scene\":" << (usable_scene(box, rgb) ? "true" : "false")
@@ -148,7 +154,9 @@ void run(const char *model_path,const char *video_path,int fps)
     pose::Model model;
     model.load(model_path);
     std::vector<uint8_t> rgb(pose::side*pose::side*3);
-    int64_t first=AV_NOPTS_VALUE, previous=-1, next_ms=0;
+    const AVRational source_time = video.container->streams[video.stream]->time_base;
+    const AVRational sample_time{1, fps};
+    int64_t first=AV_NOPTS_VALUE, previous=-1, next_sample=0;
     size_t count=0;
     const auto start=std::chrono::steady_clock::now();
     auto drain = [&]() {
@@ -160,12 +168,13 @@ void run(const char *model_path,const char *video_path,int fps)
             if (f.best_effort_timestamp==AV_NOPTS_VALUE || f.width<1 || f.height<1)
                 throw std::runtime_error("missing video presentation timestamp or dimensions");
             if (first==AV_NOPTS_VALUE) first=f.best_effort_timestamp;
-            int64_t ms=av_rescale_q(f.best_effort_timestamp-first,video.container->streams[video.stream]->time_base,{1,1000});
-            if (ms<previous) throw std::runtime_error("nonmonotonic video presentation timestamps");
-            previous=ms;
-            if (ms<next_ms) continue;
-            pose::Letterbox box(f.width,f.height);
-            video.rgb(box,rgb);
+            const int64_t elapsed_pts = f.best_effort_timestamp - first;
+            if (elapsed_pts < previous) throw std::runtime_error("nonmonotonic video presentation timestamps");
+            previous = elapsed_pts;
+            if (av_compare_ts(elapsed_pts, source_time, next_sample, sample_time) < 0) continue;
+            const int64_t ms = av_rescale_q(elapsed_pts, source_time, {1, 1000});
+            pose::Letterbox box(f.width,f.height,model.raw_heads());
+            video.rgb(box,rgb,model.raw_heads());
             std::ostringstream row;
             row << std::fixed << std::setprecision(5)
                 << "{\"t_ms\":" << ms << ",\"width\":" << f.width << ",\"height\":" << f.height << ",\"people\":";
@@ -173,8 +182,8 @@ void run(const char *model_path,const char *video_path,int fps)
             std::cout << row.str() << "}\n";
             if (!std::cout) throw std::runtime_error("cannot write pose results");
             ++count;
-            // Skip missed slots of variable-rate input; never duplicate a frame.
-            next_ms=((ms*fps/1000+1)*1000+fps-1)/fps;
+            // Select on the media time base, before rounding timestamps for JSON.
+            next_sample = av_rescale_q_rnd(elapsed_pts, source_time, sample_time, AV_ROUND_DOWN) + 1;
         }
     };
     int read;

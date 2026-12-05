@@ -1,19 +1,25 @@
 #!/bin/sh
-# Build the RK3576 runner using this release and the installed RKNN runtime.
+# Stage the EdgeFallKit RK3576 pose runner separately from earlier releases.
 set -eu
 here=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
-weights=${1:?usage: install-care-pose /path/to/yolov8n_pose.rknn}
-expected=10e7ea6c8a15d3edd57c1ee01363e29d608970c0b3e1cdbd041f38b37a68bcb4
+weights=${1:?usage: install-care-pose /path/to/yolo11n_pose_rawhead_fp16.rk3576.rknn [EXPECTED_SHA256]}
+expected=${2:-659519ae8179749925c3f15d978b760f6040a00ae01666c9050036077bac8bbd}
+[ "${#expected}" -eq 64 ] || { echo 'invalid SHA-256 length' >&2; exit 2; }
+case "$expected" in *[!0-9a-f]*) echo 'invalid SHA-256' >&2; exit 2;; esac
 [ "$(cat "$here/ROLE")" = rk3576 ] && [ "$(id -u)" -eq 0 ]
+if ! /usr/bin/python3 -B -c 'import numpy'; then
+    echo 'the RK3576 system Python requires NumPy; install python3-numpy' >&2
+    exit 1
+fi
 base=/opt/gsytrace
-store="$base/pose-runtimes"
+store="$base/edgefall-pose-runtimes"
 mkdir -p "$store"
-exec 9>"$base/pose-runtime.lock"
+exec 9>"$base/edgefall-pose-runtime.lock"
 flock -x 9
 stage=$(mktemp -d "$store/.stage.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 commit=$(cut -d ' ' -f 2 "$here/RELEASE")
-dest="$store/$commit"
+dest="$store/$commit-$expected"
 if [ ! -d "$dest" ]; then
     mkdir -m 755 "$stage/runtime"
     install -m 644 "$weights" "$stage/runtime/model.rknn"
@@ -25,5 +31,5 @@ if [ ! -d "$dest" ]; then
 fi
 (cd "$dest" && echo "$expected  model.rknn" | sha256sum -c - && sha256sum -c FILES.sha256)
 ln -s "$dest" "$stage/active"
-mv -Tf "$stage/active" "$base/pose-runtime"
+mv -Tf "$stage/active" "$base/edgefall-pose-runtime"
 echo "Pose runtime ready: $dest"

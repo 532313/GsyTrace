@@ -12,9 +12,7 @@ case "$1" in
         # Continuous JPEGs are analysed by the persistent worker in the playback service.
         [ "${GSY_CARE_CONTINUOUS:-0}" != 1 ] || exit 0
         exec /usr/bin/python3 -Bu -m gsytrace.care.detect --live --db "$STATE/hub.db" \
-            --cache "$STATE/cache" --care-db "${GSY_CARE_DB:-$STATE/care.db}" \
-            --pose "${GSY_CARE_POSE:?set the pose executable path}" \
-            --model "${GSY_CARE_MODEL:?set the pose model path}" ;;
+            --cache "$STATE/cache" --care-db "${GSY_CARE_DB:-$STATE/care.db}" ;;
     playback) exec /usr/bin/python3 -Bu -m gsytrace.playback.server --host "$HOST" --port "${PLAY_PORT:-18878}" --db "$STATE/hub.db" --cache "$STATE/cache" --audit "$STATE/clip.json" --sid "${PLAY_SESSION:-e548eb03-3b2b-4ff3-8f11-4105cd6c3490}" --start-ms "${PLAY_START_MS:-22000}" --seconds "${PLAY_SECONDS:-8}" ;;
     *) exit 2 ;;
 esac

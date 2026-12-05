@@ -1,22 +1,14 @@
 #include "model.h"
 
 #include <algorithm>
-#include <array>
-#include <cmath>
 #include <initializer_list>
 #include <ostream>
 #include <stdexcept>
 #include <string>
-#include <vector>
+#include <utility>
 
 namespace pose {
 namespace {
-constexpr int joints = 17, anchors = 8400;
-constexpr int grids[] = {80, 40, 20};
-struct Candidate {
-    int anchor;
-    float score, x1, y1, x2, y2;
-};
 
 void check(int result, const char *operation)
 {
@@ -24,92 +16,44 @@ void check(int result, const char *operation)
         throw std::runtime_error(std::string(operation) + " failed: " + std::to_string(result));
 }
 
-void shape(rknn_context ctx, rknn_query_cmd cmd, unsigned index,
-           rknn_tensor_format format, std::initializer_list<unsigned> dims)
+rknn_tensor_attr attributes(rknn_context ctx, rknn_query_cmd query, unsigned index)
 {
     rknn_tensor_attr attr{};
     attr.index = index;
-    check(rknn_query(ctx, cmd, &attr, sizeof(attr)), "rknn_query tensor");
-    if (attr.fmt != format || attr.n_dims != dims.size() ||
-        !std::equal(dims.begin(), dims.end(), attr.dims))
-        throw std::runtime_error("unexpected RKNN tensor shape: " + std::string(attr.name));
+    check(rknn_query(ctx, query, &attr, sizeof(attr)), "rknn_query tensor");
+    return attr;
+}
+
+bool shape(const rknn_tensor_attr &attr, std::initializer_list<unsigned> dims)
+{
+    return attr.n_dims == dims.size() && std::equal(dims.begin(), dims.end(), attr.dims);
 }
 
 struct Outputs {
     rknn_context ctx;
-    std::array<rknn_output,4> tensors{};
-    explicit Outputs(rknn_context context) : ctx(context) {
-        for (unsigned i = 0; i < tensors.size(); ++i) {
+    unsigned count;
+    std::array<rknn_output, 9> tensors{};
+
+    Outputs(rknn_context context, unsigned output_count) : ctx(context), count(output_count)
+    {
+        for (unsigned i = 0; i < count; ++i) {
             tensors[i].index = i;
             tensors[i].want_float = 1;
         }
-        check(rknn_outputs_get(ctx, tensors.size(), tensors.data(), nullptr), "rknn_outputs_get");
+        check(rknn_outputs_get(ctx, count, tensors.data(), nullptr), "rknn_outputs_get");
     }
-    ~Outputs() { rknn_outputs_release(ctx, tensors.size(), tensors.data()); }
-    const float *get(int i) const { return static_cast<const float *>(tensors[i].buf); }
+
+    ~Outputs() { rknn_outputs_release(ctx, count, tensors.data()); }
+
+    const float *get(int index, size_t elements) const
+    {
+        const auto &tensor = tensors[index];
+        if (!tensor.buf || tensor.size < elements * sizeof(float))
+            throw std::runtime_error("truncated RKNN pose output");
+        return static_cast<const float *>(tensor.buf);
+    }
 };
 
-// Each side is encoded as a 16-bin distribution, in channel-major order.
-float distance(const float *logits, int plane)
-{
-    float peak = logits[0];
-    for (int i = 1; i < 16; ++i)
-        peak = std::max(peak, logits[i*plane]);
-    float sum = 0, weighted = 0;
-    for (int i = 0; i < 16; ++i) {
-        float p = std::exp(logits[i*plane] - peak);
-        sum += p;
-        weighted += i*p;
-    }
-    return weighted / sum;
-}
-
-float iou(const Candidate &a, const Candidate &b)
-{
-    float w = std::max(0.f, std::min(a.x2,b.x2) - std::max(a.x1,b.x1));
-    float h = std::max(0.f, std::min(a.y2,b.y2) - std::max(a.y1,b.y1));
-    float area = (a.x2-a.x1)*(a.y2-a.y1) + (b.x2-b.x1)*(b.y2-b.y1);
-    return w*h / (area-w*h);
-}
-
-std::vector<Candidate> people(const Outputs &out)
-{
-    std::vector<Candidate> candidates;
-    int offset = 0;
-    for (int head = 0; head < 3; ++head) {
-        int grid = grids[head], plane = grid*grid, stride = side/grid;
-        auto logits = out.get(head);
-        for (int i = 0; i < plane; ++i) {
-            float score = 1.f / (1.f + std::exp(-logits[64*plane+i]));
-            if (score < 0.25f)
-                continue;
-            float x = i%grid + 0.5f, y = i/grid + 0.5f;
-            const float *anchor = logits+i;
-            candidates.push_back({offset+i, score,
-                (x-distance(anchor,plane))*stride, (y-distance(anchor+16*plane,plane))*stride,
-                (x+distance(anchor+32*plane,plane))*stride, (y+distance(anchor+48*plane,plane))*stride});
-        }
-        offset += plane;
-    }
-    std::stable_sort(candidates.begin(), candidates.end(),
-                     [](const Candidate &a,const Candidate &b) { return a.score>b.score; });
-    std::vector<Candidate> kept;
-    for (const auto &c : candidates) {
-        if (std::none_of(kept.begin(), kept.end(),
-                         [&](const Candidate &k) { return iou(c,k)>0.45f; }))
-            kept.push_back(c);
-    }
-    return kept;
-}
-}
-
-Letterbox::Letterbox(int w, int h)
-{
-    double ratio = double(side) / std::max(w,h);
-    width = std::clamp(int(w*ratio), 1, side);
-    height = std::clamp(int(h*ratio), 1, side);
-    left = (side-width)/2;
-    top = (side-height)/2;
 }
 
 Model::~Model() { if (context) rknn_destroy(context); }
@@ -119,14 +63,47 @@ void Model::load(const char *path)
     check(rknn_init(&context, const_cast<char *>(path), 0, 0, nullptr), "rknn_init");
     rknn_input_output_num io{};
     check(rknn_query(context, RKNN_QUERY_IN_OUT_NUM, &io, sizeof(io)), "rknn_query I/O");
-    if (io.n_input != 1 || io.n_output != 4)
-        throw std::runtime_error("expected one image and four YOLOv8 pose outputs");
-    shape(context, RKNN_QUERY_INPUT_ATTR, 0, RKNN_TENSOR_NHWC, {1,side,side,3});
-    for (unsigned head=0; head<3; ++head) {
-        unsigned size = grids[head];
-        shape(context, RKNN_QUERY_OUTPUT_ATTR, head, RKNN_TENSOR_NCHW, {1,65,size,size});
+    if (io.n_input != 1 || (io.n_output != 4 && io.n_output != 9))
+        throw std::runtime_error("expected one image and four legacy or nine raw pose outputs");
+    output_count = io.n_output;
+    const auto input = attributes(context, RKNN_QUERY_INPUT_ATTR, 0);
+    if (!shape(input, {1, side, side, 3}) && !(raw_heads() && shape(input, {1, 3, side, side})))
+        throw std::runtime_error("unexpected RKNN pose input dimensions");
+
+    if (!raw_heads()) {
+        for (unsigned i = 0; i < grids.size(); ++i) {
+            const unsigned grid = grids[i];
+            const auto attr = attributes(context, RKNN_QUERY_OUTPUT_ATTR, i);
+            if (attr.fmt != RKNN_TENSOR_NCHW || !shape(attr, {1, 65, grid, grid}))
+                throw std::runtime_error("unexpected legacy RKNN detection dimensions");
+        }
+        const auto points = attributes(context, RKNN_QUERY_OUTPUT_ATTR, 3);
+        if (points.fmt != RKNN_TENSOR_NCHW || !shape(points, {1, joints, 3, anchors}))
+            throw std::runtime_error("unexpected legacy RKNN keypoint dimensions");
+        return;
     }
-    shape(context, RKNN_QUERY_OUTPUT_ATTR, 3, RKNN_TENSOR_NCHW, {1,17,3,anchors});
+
+    for (unsigned i = 0; i < output_count; ++i) {
+        const auto attr = attributes(context, RKNN_QUERY_OUTPUT_ATTR, i);
+        for (unsigned level = 0; level < grids.size(); ++level) {
+            const unsigned grid = grids[level];
+            auto &head = head_indices[level];
+            for (auto [channels, slot] : {std::pair{64U, &head.boxes}, std::pair{1U, &head.scores},
+                                          std::pair{51U, &head.keypoints}}) {
+                const bool channel_last = shape(attr, {1, grid, grid, channels});
+                if (!channel_last && !shape(attr, {1, channels, grid, grid}))
+                    continue;
+                if (*slot >= 0)
+                    throw std::runtime_error("duplicate RKNN pose output dimensions");
+                *slot = i;
+                output_channel_last[i] = channel_last;
+            }
+        }
+    }
+    if (std::any_of(head_indices.begin(), head_indices.end(), [](const HeadIndices &indices) {
+            return indices.boxes < 0 || indices.scores < 0 || indices.keypoints < 0;
+        }))
+        throw std::runtime_error("expected RKNN raw pose heads with 64/1/51 channels at 80/40/20 grids");
 }
 
 void Model::infer(uint8_t *rgb, const Letterbox &box, std::ostream &stream)
@@ -135,30 +112,42 @@ void Model::infer(uint8_t *rgb, const Letterbox &box, std::ostream &stream)
     input.buf = rgb;
     input.type = RKNN_TENSOR_UINT8;
     input.fmt = RKNN_TENSOR_NHWC;
-    input.size = side*side*3;
-    check(rknn_inputs_set(context,1,&input), "rknn_inputs_set");
-    check(rknn_run(context,nullptr), "rknn_run");
-    Outputs out(context);
-    const float *points = out.get(3);
-    auto detections = people(out);
+    input.size = side * side * 3;
+    check(rknn_inputs_set(context, 1, &input), "rknn_inputs_set");
+    check(rknn_run(context, nullptr), "rknn_run");
+    Outputs out(context, output_count);
+
+    std::array<Head, grids.size()> heads{};
+    for (unsigned level = 0; level < grids.size(); ++level) {
+        const int grid = grids[level], cells = grid * grid;
+        if (raw_heads()) {
+            const auto &indices = head_indices[level];
+            const auto view = [&](int index, int channels) -> TensorView {
+                return {out.get(index, cells * channels), grid, channels, output_channel_last[index]};
+            };
+            heads[level] = {view(indices.boxes, 64), view(indices.scores, 1), view(indices.keypoints, 51)};
+        } else {
+            const float *combined = out.get(level, 65 * cells);
+            heads[level] = {{combined, grid, 64, false}, {combined + 64 * cells, grid, 1, false}, {}};
+        }
+    }
+    const float *legacy_points = raw_heads() ? nullptr : out.get(3, joints * 3 * anchors);
+    const auto people = decode(heads, legacy_points, box);
     stream << '[';
-    for (size_t n = 0; n < detections.size(); ++n) {
-        const Candidate &c = detections[n];
+    for (size_t n = 0; n < people.size(); ++n) {
+        const auto &person = people[n];
         if (n) stream << ',';
-        stream << "{\"score\":" << c.score << ",\"keypoints\":[";
+        stream << "{\"score\":" << person.score << ",\"bbox\":["
+               << person.bbox[0] << ',' << person.bbox[1] << ',' << person.bbox[2] << ',' << person.bbox[3]
+               << "],\"keypoints\":[";
         for (int k = 0; k < joints; ++k) {
-            const float *p = points + (3*k)*anchors + c.anchor;
-            float x = (p[0] - box.left)/box.width;
-            float y = (p[anchors] - box.top)/box.height;
-            float confidence = p[2*anchors];
-            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(confidence))
-                throw std::runtime_error("nonfinite pose output");
             if (k) stream << ',';
-            stream << '[' << std::clamp(x,0.f,1.f) << ',' << std::clamp(y,0.f,1.f)
-                   << ',' << std::clamp(confidence,0.f,1.f) << ']';
+            const auto &point = person.keypoints[k];
+            stream << '[' << point[0] << ',' << point[1] << ',' << point[2] << ']';
         }
         stream << "]}";
     }
     stream << ']';
 }
+
 }

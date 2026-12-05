@@ -9,13 +9,13 @@ from contextlib import closing
 from pathlib import Path
 
 from gsytrace.care.events import CareStore
-from gsytrace.care.sequence import FallSequence
+from gsytrace.care.stream import pose_paths
 from gsytrace.playback.server import DEVICE, original
 from gsytrace.sync.sources import connect_readonly, manifest
 
 
 def poses(cfg, path):
-    result = subprocess.run([cfg.pose, '--model', cfg.model, '--video', path, '--fps', str(cfg.fps)],
+    result = subprocess.run([cfg.pose.resolve(), '--model', cfg.model, '--video', path, '--fps', str(cfg.fps)],
                             check=True, stdout=subprocess.PIPE, timeout=180, encoding='utf-8')
     frames = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
     if not frames:
@@ -23,25 +23,44 @@ def poses(cfg, path):
     return frames
 
 
-def analyse_session(cfg, sid, fetch=original, infer=poses):
+def analyse_frames(frames, detector_factory=None):
+    if detector_factory is None:
+        from gsytrace.care.edgefall_detector import EdgeFallDetector
+        detector_factory = EdgeFallDetector
+    detector = detector_factory()
+    count = usable = 0
+    first = None
+    for frame in frames:
+        observation = detector.observe(frame)
+        count += 1
+        usable += observation.has_person
+        if first is None and observation.falls:
+            first = observation.falls[0]
+    if first is not None:
+        return dict(decision='fall', reason='edgefallkit', at_ms=first.observed_at_ms,
+                    frames=count, usable=usable, track_id=first.track_id)
+    return dict(decision='clear' if usable else 'unknown',
+                reason='no_confirmed_fall' if usable else 'no_reliable_person',
+                at_ms=None, frames=count, usable=usable)
+
+
+def session_frames(cfg, sid, fetch, infer):
     session, video = manifest(cfg.db, DEVICE, sid, 'video')
-    sequence = FallSequence()
     previous_end = None
     for row in sorted(video, key=lambda r: r['start_us']):
-        if previous_end is not None:
-            if row['start_us'] < previous_end:
-                raise ValueError('video segments overlap')
-            if row['start_us'] - previous_end > 550_000:
-                sequence.lost_track |= sequence.reference is not None
-                sequence.reset_track()
+        if previous_end is not None and row['start_us'] < previous_end:
+            raise ValueError('video segments overlap')
         offset = (row['start_us'] - session['started_us']) // 1000
         path = fetch(cfg, sid, row, 'video')
         for frame in infer(cfg, path):
             # The final container frame can reach the next segment's boundary after rounding.
             if frame['t_ms'] * 1000 < row['end_us'] - row['start_us']:
-                sequence.observe(frame, offset)
+                yield dict(frame, t_ms=frame['t_ms'] + offset)
         previous_end = row['end_us']
-    return sequence.result()
+
+
+def analyse_session(cfg, sid, fetch=original, infer=poses, *, detector_factory=None):
+    return analyse_frames(session_frames(cfg, sid, fetch, infer), detector_factory)
 
 
 class LiveWorker:
@@ -142,9 +161,10 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--live', action='store_true')
     mode.add_argument('--video', type=Path, help='preview a local video, without publishing by default')
-    parser.add_argument('--pose', required=True, type=Path)
-    parser.add_argument('--model', required=True, type=Path)
-    parser.add_argument('--fps', type=int, default=8, choices=range(4, 16), metavar='4..15')
+    pose, model = pose_paths()
+    parser.add_argument('--pose', default=pose, type=Path)
+    parser.add_argument('--model', default=model, type=Path)
+    parser.add_argument('--fps', type=int, default=15, choices=range(4, 16), metavar='4..15')
     parser.add_argument('--db', type=Path, help='synchronization manifest database')
     parser.add_argument('--cache', type=Path, help='original video cache')
     parser.add_argument('--care-db', type=Path, help='shared care SQLite database')
@@ -169,10 +189,7 @@ def main():
         finally:
             worker.conn.close()
     else:
-        sequence = FallSequence()
-        for frame in poses(cfg, cfg.video):
-            sequence.observe(frame)
-        result = sequence.result()
+        result = analyse_frames(poses(cfg, cfg.video))
         if cfg.emit and result['decision'] == 'fall':
             digest = hashlib.sha256()
             with cfg.video.open('rb') as video:

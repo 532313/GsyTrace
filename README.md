@@ -1,6 +1,6 @@
 # GsyTrace 双板居家看护系统
 
-RV1106 采集并推送摄像头画面，在小屏显示实时预览与检测状态。RK3576 运行姿态推理、跌倒状态机和本地 Qwen，提供家属提醒、回执和事件回放。系统也支持白天连续无人警告，以及按需录像、原片同步和回放。
+RV1106 采集并推送摄像头画面，在小屏显示实时预览与检测状态。RK3576 运行 EdgeFallKit 姿态推理、多人跟踪和跌倒状态机，提供家属提醒、回执和事件回放。系统也支持白天连续无人警告，以及按需录像、原片同步和回放。
 
 ## 项目结构
 
@@ -46,8 +46,8 @@ RK3576 的应用包与模型输入分开。模型依赖应保留锁文件指定�
 | --- | --- | --- |
 | SenseVoice 转录和 Silero VAD | [ASR 锁文件](hub/gsytrace/models/asr.lock.json) | `./install-asr-runtime /path/to/asr-bundle` |
 | Qwen3.5-0.8B 视觉图注 | [RK3576 锁文件](hub/gsytrace/models/rk3576.lock.json) | `./install-caption-runtime install --bundle /path/to/vlm-bundle` |
-| YOLOv8n-Pose 人体姿态 | [权重和校验说明](hub/gsytrace/models/pose/README.md) | `./install-care-pose /path/to/yolov8n_pose.rknn` |
-| 本地 Qwen 跌倒和无人语义复核 | [Qwen 运行说明](hub/gsytrace/models/qwen/README.md) | `./install-care-qwen` |
+| EdgeFallKit YOLO11n-Pose FP16 姿态推理 | [权重生成与校验](hub/gsytrace/models/pose/README.md) | `./install-care-pose /path/to/yolo11n_pose_rawhead_fp16.rk3576.rknn EXPECTED_SHA256` |
+| 本地 Qwen 无人语义复核 | [Qwen 运行说明](hub/gsytrace/models/qwen/README.md) | `./install-care-qwen` |
 
 Qwen 复核复用锁定的图注语言模型和 RKLLM 运行库。运行图注的权重来自 [Rockchip 模型库](https://console.box.lenovo.com/l/l0tXb8) 中的 `1.3.0/RK3576/Qwen3.5-0.8B`。C++ 工作者使用 [锁定的 RKLLM 1.3.1 头文件及 aarch64 运行库](https://github.com/airockchip/rknn-llm/tree/f7390530443bf84f0394255a449d7cbe81e69d1c)，板上编译还需要 G++、pkg-config、OpenCV 4 和 Qt 5 Core 开发包。用 `PYTHONPATH=hub python3 -B -m gsytrace.models.caption control` 检查板端控制图。录制复盘入口为 `./session-tools asr|prepare|review`，各子命令支持 `--help`。
 

@@ -1,39 +1,43 @@
-# RK3576 posture extraction
+# RK3576 姿态模型
 
-Build on the RK3576 using the RKNN runtime already installed for GsyTrace and the
-FFmpeg development packages for libavformat, libavcodec, libswscale and libavutil.
-The program reads a local MP4 and writes one JSON object per sampled frame to
-standard output. Diagnostics and processing time go to standard error.
+5727 版本使用 EdgeFallKit 的 RK3576 YOLO11n-Pose FP16 九输出模型。运行包提供姿态程序源码和由 EdgeFallKit 发布的 RK3576 时序权重。YOLO 权重依照上游许可单独准备。[EdgeFallKit 模型说明](https://github.com/suharvest/edgefallkit/blob/f6b572ec09a377b76e87ec53ae675233ecf9cd39/platforms/rknn/README.md) · [上游第三方许可](https://github.com/suharvest/edgefallkit/blob/f6b572ec09a377b76e87ec53ae675233ecf9cd39/THIRD_PARTY_NOTICES.md)
+
+## 生成姿态权重
+
+在 x86_64 Linux 或 WSL 的 Python 3.10 环境准备转换工具。从仓库根目录运行以下命令。
 
 ```sh
-hub/gsytrace/models/pose/build ./gsy-pose
-curl -fL https://raw.githubusercontent.com/Seeed-Projects/reComputer-RK-CV/559b92c9852b73bfdbcc22be1b0f7de3c4adecfc/src/rk3576_yolov8_pose/model/yolov8n_pose.rknn -o pose.rknn
-echo '10e7ea6c8a15d3edd57c1ee01363e29d608970c0b3e1cdbd041f38b37a68bcb4  pose.rknn' | sha256sum -c -
-./gsy-pose --model pose.rknn --video session.mp4 --fps 8 > session.poses.jsonl
+python3 -m venv /tmp/gsytrace-pose-venv
+. /tmp/gsytrace-pose-venv/bin/activate
+python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.4.0 torchvision==0.19.0
+python -m pip install rknn-toolkit2==2.3.2 ultralytics==8.3.207 onnx==1.16.1 'numpy<2' 'setuptools<81'
+./scripts/build-edgefall-pose /path/to/model-output
 ```
 
-Set `GSY_RKNN_RUNTIME` to override `/opt/gsytrace/vlm-runtime` during compilation.
-Download and verify the model once before running the demonstration offline.
+脚本校验 Ultralytics 原始权重及 EdgeFallKit 固定提交的导出脚本，生成 `.rknn`、转换记录和本次构建的 `SHA256SUMS`。可以在命令末尾传入已下载的官方 `yolo11n-pose.pt`。如果已持有 EdgeFallKit 公布校验值的 RK3576 FP16 权重，可以直接安装。
 
-Each row has `t_ms`, `width`, `height` and `people`. Time is relative to the first
-decoded video frame. Sampling uses source presentation timestamps, so a 25 fps
-recording sampled at 8 fps has an observation on the first decoded frame at
-or after each 125 ms boundary. Each person includes a detection score and 17
-COCO keypoints in the model's original order. Each keypoint gives x divided by
-the source width, y divided by the source height and its model confidence.
-An empty `people` array records a frame with no detection.
-
-RGB input is letterboxed to 640 by 640 with a fill value of 56. The three
-detection heads use sigmoid person scores and 16-bin bounding-box distances.
-Greedy intersection-over-union suppression uses 0.45 and a person score
-threshold of 0.25. The fourth output carries the coordinates and confidence for
-all 17 keypoints. [Seeed RK3576 pose reference](https://github.com/Seeed-Projects/reComputer-RK-CV/tree/main/src/rk3576_yolov8_pose)
-
-Run the model acceptance check with a public test image and locally generated
-black frames. It checks timestamp sampling, empty frames, multiple people and
-one visible hip's coordinates in the original portrait image.
+将生成的 `.rknn` 和 `SHA256SUMS` 复制到 RK3576。从已安装的 RK3576 应用发布目录，以 root 运行安装命令。板端 Python 需要 `python3-numpy`，编译姿态程序需要随板安装的 RKNN runtime 及 FFmpeg 开发库。
 
 ```sh
-curl -fL https://raw.githubusercontent.com/ultralytics/assets/main/im/bus.jpg -o bus.jpg
-python3 tests/integration/models/check_pose.py --pose ./gsy-pose --model pose.rknn --bus bus.jpg
+./install-care-pose /path/to/yolo11n_pose_rawhead_fp16.rk3576.rknn EXPECTED_SHA256
+```
+
+用 `SHA256SUMS` 里的值替换 `EXPECTED_SHA256`。省略第二个参数时，安装脚本校验上游公布的原始 RK3576 权重。模型安装路径为 `/opt/gsytrace/edgefall-pose-runtime`，可用 `GSY_EDGEFALL_POSE` 和 `GSY_EDGEFALL_MODEL` 配置自定义位置。
+
+## 姿态输出与验证
+
+MP4 模式按源时间戳采样，JPEG 流模式由 Hub 将 RV1106 的采集时间关联到姿态。每个检测包含 `score`、归一化原图边框 `bbox=[x1,y1,x2,y2]` 和 17 个 COCO 关键点。九个输出分为三尺度的框距离、人体得分和姿态关键点。姿态解码采用 EdgeFallKit 修正后的坐标偏移。
+
+```sh
+PYTHONPATH=/opt/gsytrace/current/hub:/opt/gsytrace/current/vendor \
+  python3 -B -m gsytrace.care.detect --video session.mp4
+```
+
+也可以在宿主机上运行纯 C++ 的姿态解码单元测试。
+
+```sh
+c++ -std=c++17 -Wall -Wextra -Werror -I hub/gsytrace/models/pose \
+  hub/gsytrace/models/pose/decoder.cpp tests/integration/models/check_pose_decoder.cpp \
+  -o /tmp/gsytrace-pose-check
+/tmp/gsytrace-pose-check
 ```

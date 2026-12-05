@@ -8,15 +8,25 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 from gsytrace.care.events import CareError, CareStore
+from gsytrace.care.edgefall.fall_core import TemporalMLP
 from gsytrace.care.http import CareAPI
 from gsytrace.care.presence import Evidence, PresenceWindow
 from gsytrace.care.stream import ContinuousCare, presence_evidence
 from gsytrace.playback.server import HubServer
 from test_care_events import QuietHandler
-from test_care_detect import DOWN, UP, frame, movement
+from test_edgefall_detector import frame as pose_frame, person
+
+
+def frame(lying=False):
+    return pose_frame(0, person(lying=lying))
+
+
+def movement():
+    return [frame() for _ in range(9)] + [frame(True) for _ in range(6)]
 
 
 class FakePose:
@@ -28,7 +38,7 @@ class FakePose:
     def __call__(self, jpeg):
         self.entered.set()
         self.release.wait(2)
-        return self.samples.popleft() if self.samples else frame(0, UP)
+        return self.samples.popleft() if self.samples else frame()
 
     def close(self):
         self.release.set()
@@ -36,6 +46,9 @@ class FakePose:
 
 class StreamTests(unittest.TestCase):
     def setUp(self):
+        prediction = patch.object(TemporalMLP, 'update', return_value=(True, .95))
+        prediction.start()
+        self.addCleanup(prediction.stop)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.t = 10.
@@ -81,60 +94,58 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(self.live.board_status()['monitor_status'], 'empty')
         self.push([invalid_scene], source='camera')
         self.assertEqual(self.live.board_status()['monitor_status'], 'unknown')
-        self.push([frame(0, UP)] * 4, source='camera')
+        self.push([frame()] * 4, source='camera')
         self.assertEqual(self.live.board_status()['monitor_status'], 'standing')
         self.t += 3
         self.assertEqual(self.live.board_status(), {'monitor_online': False})
 
     def test_low_status_requires_recent_standing_and_reliable_pose(self):
-        self.push([frame(0, DOWN)] * 13, source='camera')
-        self.assertEqual(self.live.board_status()['monitor_status'], 'present')
-        samples = movement(DOWN)
+        self.push([frame(True)] * 13, source='camera')
+        self.assertEqual(self.live.board_status()['monitor_status'], 'low')
+        self.assertIsNone(self.store.board())
+        samples = movement()
         self.push(samples[:10], source='camera')
         self.assertEqual(self.live.board_status()['monitor_status'], 'low')
         self.assertIsNone(self.store.board())
-        weak = frame(0, DOWN)
+        weak = frame(True)
         weak['people'][0]['keypoints'][5][2] = .21
+        weak['people'][0]['keypoints'][6][2] = .21
         self.push([weak], source='camera')
-        self.assertEqual(self.live.board_status()['monitor_status'], 'present')
+        self.assertEqual(self.live.board_status()['monitor_status'], 'verifying')
         self.t += .6
-        self.push([frame(0, DOWN)], source='camera')
-        self.assertEqual(self.live.board_status()['monitor_status'], 'present')
+        self.push([frame(True)], source='camera')
+        self.assertEqual(self.live.board_status()['monitor_status'], 'low')
         self.assertIsNone(self.store.board())
 
-    def test_verifying_is_visible_during_semantics_and_clears_on_switch(self):
+    def test_busy_absence_semantics_does_not_delay_fall_or_lose_clip_anchor(self):
         entered = threading.Event()
         release = threading.Event()
         def classify(*_):
             entered.set()
             release.wait(3)
-            return '1'
+            return '0'
 
         self.live.close()
-        self.live = ContinuousCare(self.store, self.pose, monotonic=lambda: self.t, generate=classify)
+        self.live = ContinuousCare(self.store, self.pose, monotonic=lambda: self.t,
+                                   presence=PresenceWindow(duration_s=.25), generate=classify)
         self.addCleanup(self.live.close)
         self.addCleanup(release.set)
         self.live.note_clock(self.boot, int(self.t * 1000000))
-        self.push(movement(DOWN), source='camera')
+        empty = dict(width=640, height=360, people=[], usable_scene=True)
+        self.push([empty] * 5, source='camera')
         self.assertTrue(entered.wait(2))
-        self.assertEqual(self.live.board_status()['monitor_status'], 'verifying')
-        self.assertIsNone(self.store.board())
-
-        self.pose.release.clear()
-        self.addCleanup(self.pose.release.set)
-        self.stream = str(uuid4())
-        timestamp = self.offer(source='camera')
-        self.assertEqual(self.live.board_status(), {'monitor_online': False})
-        self.pose.release.set()
-        self.wait_frame(timestamp)
-        self.assertEqual(self.live.board_status()['monitor_status'], 'present')
+        self.push(movement(), source='camera')
+        event = self.store.board()
+        self.assertEqual(event['state'], 'pending')
+        with self.store.transaction() as (db, _):
+            clip = db.execute('SELECT boot_id, stream_id, frame_us FROM care_clips WHERE id=?',
+                              (event['id'],)).fetchone()
+        self.assertEqual(tuple(clip), (self.boot, self.stream, self.live.status()['last_event']['frame_us']))
         release.set()
-        self.live.close()
-        self.assertIsNone(self.store.board())
 
     def test_pose_failure_clears_board_observation(self):
-        self.push([frame(0, UP)], source='camera')
-        self.assertEqual(self.live.board_status()['monitor_status'], 'present')
+        self.push([frame()], source='camera')
+        self.assertEqual(self.live.board_status()['monitor_status'], 'standing')
         self.pose.samples.append({})
         self.offer(source='camera')
         deadline = time.monotonic() + 2
@@ -165,7 +176,7 @@ class StreamTests(unittest.TestCase):
         self.assertIsNone(self.store.board())
 
     def test_alert_is_immediate_once_and_rearms_after_recovery(self):
-        self.push(movement(DOWN))
+        self.push(movement())
         first = self.live.status()['last_event']
         self.assertEqual(self.store.board()['state'], 'pending')
         self.assertEqual(first['stream_id'], self.stream)
@@ -174,13 +185,13 @@ class StreamTests(unittest.TestCase):
         self.assertLessEqual(first['frame_us'] - first['low_since_us'], 500_000)
         self.assertEqual(self.live.status()['fall_candidates'], 1)
         self.store.action(first['id'], 'cancel')
-        self.push([frame(0, DOWN) for _ in range(24)])
+        self.push([frame(True) for _ in range(24)])
         self.assertEqual(self.live.status()['last_event']['id'], first['id'])
-        self.push(movement(DOWN))
+        self.push([frame() for _ in range(20)] + movement())
         self.assertNotEqual(self.live.status()['last_event']['id'], first['id'])
 
     def test_no_splice_across_source_or_missing_interval(self):
-        samples = movement(DOWN)
+        samples = movement()
         self.push(samples[:10])
         self.assertIsNone(self.store.board())
         old = self.stream
@@ -262,7 +273,7 @@ class StreamTests(unittest.TestCase):
         self.wait_frame(125_000)
 
     def test_host_and_board_sleep_do_not_splice_short_source_interval(self):
-        samples = movement(DOWN)
+        samples = movement()
         self.push(samples[:10])
         self.assertIsNone(self.store.board())
         old_time = self.t
@@ -322,7 +333,7 @@ class StreamTests(unittest.TestCase):
             self.assertIsNone(conn.sock)
         self.assertEqual(request('GET','/api/care/stream',family)[0], 401)
         self.assertEqual(request('GET','/api/care/board',board),
-                         (200, {'event': None, 'monitor_online': True, 'monitor_status': 'present'}))
+                         (200, {'event': None, 'monitor_online': True, 'monitor_status': 'standing'}))
         self.assertEqual(request('GET','/api/care/family',family), (200, {'events': []}))
         event = self.store.create('test', 20)
         self.store.action(event['id'], 'cancel')

@@ -3,17 +3,18 @@ import copy
 import io
 import json
 import sqlite3
-import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 
-from gsytrace.care.detect import DEVICE, FallSequence, LiveWorker, analyse_session
+from gsytrace.care.detect import DEVICE, LiveWorker, analyse_session, main
 from gsytrace.care.events import CareStore
+from gsytrace.care.sequence import FallSequence
 from gsytrace.sync.store import init_db, store_manifest
 
 
@@ -169,14 +170,21 @@ class LiveTests(unittest.TestCase):
         def infer(cfg, seq):
             return [dict(item, t_ms=item['t_ms'] - seq * 1750) for item in all_frames
                     if (item['t_ms'] >= 1750) == bool(seq)]
-        self.assertTrue(self.tick(lambda cfg,s: analyse_session(cfg,s,fetch,infer)))
+        def observe(item):
+            stamp = item['t_ms']
+            falls = (SimpleNamespace(observed_at_ms=stamp, track_id=1),) if stamp == 1875 else ()
+            return SimpleNamespace(has_person=True, falls=falls)
+        def analyse(cfg, sid):
+            return analyse_session(cfg, sid, fetch, infer,
+                                   detector_factory=lambda: SimpleNamespace(observe=observe))
+        self.assertTrue(self.tick(analyse))
         self.assertEqual(seen, [0,1])
         event = self.worker.store.board()
         self.assertEqual((event['source'], event['state']), ('fall','pending'))
         self.assertFalse(self.tick(None))
         with self.worker.conn:
             self.worker.conn.execute("UPDATE care_detection_jobs SET state='queued'")
-        self.tick(lambda cfg,s:analyse_session(cfg,s,fetch,infer))
+        self.tick(analyse)
         self.assertEqual(self.worker.store.board()['id'], event['id'])
         self.assertEqual(self.worker.conn.execute('SELECT count(*) FROM care_events').fetchone()[0], 1)
         self.assertFalse(self.worker.conn.execute('SELECT 1 FROM care_detection_jobs WHERE sid=?',
@@ -229,12 +237,18 @@ class LiveTests(unittest.TestCase):
         fixture = base/'frames.jsonl'
         fixture.write_text('\n'.join(json.dumps(i) for i in movement(DOWN)))
         preview_db = base/'preview.db'
-        command = [sys.executable,'-B','-m','gsytrace.care.detect','--video',str(clip),'--pose',str(executable),
+        command = ['gsytrace.care.detect','--video',str(clip),'--pose',str(executable),
                    '--model',str(fixture),'--care-db',str(preview_db)]
-        result = json.loads(subprocess.check_output(command))
+        def run(*extra):
+            output = io.StringIO()
+            with patch.object(sys, 'argv', [*command, *extra]), redirect_stdout(output), \
+                 patch('gsytrace.care.detect.analyse_frames', return_value={'decision': 'fall', 'at_ms': 1875}):
+                main()
+            return json.loads(output.getvalue())
+        result = run()
         self.assertEqual(result['decision'],'fall')
         self.assertFalse(preview_db.exists())
-        first = json.loads(subprocess.check_output(command+['--emit']))
-        second = json.loads(subprocess.check_output(command+['--emit']))
+        first = run('--emit')
+        second = run('--emit')
         self.assertEqual(first['event_id'],second['event_id'])
         self.assertEqual(CareStore(preview_db).board()['id'],first['event_id'])

@@ -42,7 +42,7 @@ int care_camera(struct care_record *record)
     bound = true;
 
     uint64_t last_delivery = care_now_us(), native_origin = 0, mono_origin = 0;
-    uint64_t next_slot = 0;
+    uint64_t next_slot = 0, next_record_slot = 0;
     while (!care_stop) {
         VENC_PACK_S pack = {0};
         VENC_STREAM_S frame = {.pstPack = &pack, .u32PackCount = 1};
@@ -71,13 +71,17 @@ int care_camera(struct care_record *record)
             queued = -1;
         } else if (pts >= next_slot) {
             queued = care_queue_jpeg(jpeg, pack.u32Len, pts);
-            if (queued == 0) {
+            if (queued == 0 && pts >= next_record_slot) {
                 care_record_frame(record, jpeg, pack.u32Len, pts);
                 care_preview_send(&preview, jpeg, pack.u32Len, pts);
+                if (!next_record_slot)
+                    next_record_slot = pts;
+                const uint64_t interval = 1000000 / CARE_RECORD_FPS;
+                next_record_slot += ((pts - next_record_slot) / interval + 1) * interval;
             }
             if (!next_slot)
                 next_slot = pts;
-            /* Keep the time grid when the encoder emits more than eight frames per second. */
+            /* Keep the sampling grid when the encoder supplies extra frames. */
             const uint64_t interval = 1000000 / STREAM_FPS;
             next_slot += ((pts - next_slot) / interval + 1) * interval;
         }
