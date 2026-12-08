@@ -16,6 +16,19 @@ rc10 的小屏和网页采用英文界面。小屏显示疑似跌倒确认时，
 | `scripts/` | 从干净检出构建和安装双板发布包 |
 | `tests/` | 设备端和 Hub 单元测试、双板集成验收 |
 | `cmake/`、`third_party/` | RV1106 工具链和第三方 C 依赖 |
+| [`third_party/luckfox-sdk`](third_party/luckfox-sdk) | RV1106 的 Luckfox Pico SDK |
+
+## Luckfox SDK
+
+Luckfox Pico SDK 作为 Git 子模块放在 [`third_party/luckfox-sdk`](third_party/luckfox-sdk)，固定到两个分支发布记录共同使用的官方基线 `824b817f8`。在 WSL 的 Linux 文件系统中运行以下命令获取源码。
+
+```sh
+git submodule update --init --depth 1 -- third_party/luckfox-sdk
+```
+
+从 SDK 源码开始时，先按官方说明准备工具链、媒体库和 Buildroot staging。用于 GsyTrace 的 staging 需包含 Boost.Asio 和 WebSocket++。SDK 构建好后，可运行 `export GSY_SDK_ROOT="$PWD/third_party/luckfox-sdk"` 指向该目录。如果已有可用的 SDK，继续使用原路径即可。
+
+[Luckfox 官方 SDK 和构建说明](https://github.com/LuckfoxTECH/luckfox-pico/tree/824b817f889c2cbff1d48fcdb18ab494a68f69d1)
 
 ## 构建双板发布包
 
