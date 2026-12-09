@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "care_record.h"
 #include "care_avi.h"
+#include "care_audio.h"
 #include "care_history.h"
 #include "care_stream.h"
 
@@ -30,6 +31,7 @@ enum { WINDOW_US = 10000000, RETENTION_US = 40000000, MAX_GAP_US = 290000,
 
 struct care_record {
     struct care_history *history;
+    struct care_audio *audio;
     pthread_t control, upload;
     atomic_bool stopping;
     const char *base, *authorization, *mountpoint;
@@ -210,6 +212,25 @@ static bool load_metadata(int dir, struct clip *clip)
            clip->first > 0 && clip->first < clip->last;
 }
 
+struct clip_audio {
+    struct care_audio *audio;
+    uint64_t end_us;
+};
+
+/* The final AVI frame spans a full slot; do not include microphone samples
+ * beyond the authorized event window in that slot. */
+static size_t read_clip_audio(void *context, uint64_t first, int16_t *out, size_t count)
+{
+    struct clip_audio *clip = context;
+    size_t allowed = 0;
+    if (first < clip->end_us) {
+        uint64_t available = (clip->end_us - first) * CARE_AUDIO_RATE / 1000000;
+        allowed = available < count ? (size_t)available : count;
+    }
+    memset(out + allowed, 0, (count - allowed) * sizeof(*out));
+    return count - allowed + care_audio_read(clip->audio, first, out, allowed);
+}
+
 /* This runs on the control worker so card latency never blocks VENC or live upload. */
 static bool store_clip(struct care_record *r, int root, const char *id,
                        uint64_t first, uint64_t last, bool whole)
@@ -221,8 +242,10 @@ static bool store_clip(struct care_record *r, int root, const char *id,
         return false;
     int dir = open_directory(root, stage);
     int fd = dir < 0 ? -1 : openat(dir, "clip.avi", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    struct clip_audio audio = {.audio = r->audio, .end_us = last};
     struct care_avi *avi = fd < 0 ? NULL : care_avi_open(fd, r->width, r->height, r->fps,
-                                                      2 * WINDOW_US / 1000000 * r->fps + 4);
+                                                      2 * WINDOW_US / 1000000 * r->fps + 4,
+                                                      r->audio ? read_clip_audio : NULL, &audio);
     bool ok = false;
     if (avi) {
         enum care_history_result covered = care_history_visit(r->history, r->stream, first, last,
@@ -231,7 +254,8 @@ static bool store_clip(struct care_record *r, int root, const char *id,
         if ((covered == CARE_HISTORY_COMPLETE || covered == CARE_HISTORY_INCOMPLETE) &&
             care_avi_finish(avi, &info) == 0 && info.frames >= 2 && fsync(fd) == 0) {
             struct clip clip = {.first = info.first_us, .last = info.last_us,
-                                .complete = whole && covered == CARE_HISTORY_COMPLETE && !info.missing_slots};
+                                .complete = whole && covered == CARE_HISTORY_COMPLETE && !info.missing_slots &&
+                                            r->audio && !info.missing_samples};
             memcpy(clip.boot, r->boot, sizeof(clip.boot));
             memcpy(clip.stream, r->stream, sizeof(clip.stream));
             ok = save_metadata(dir, &clip) && fsync(dir) == 0;
@@ -399,6 +423,9 @@ struct care_record *care_record_start(const char *base, const char *authorizatio
     r->history = care_history_create(42 * fps, CARE_HISTORY_BYTES, RETENTION_US, MAX_GAP_US);
     if (!r->history || care_history_reset(r->history, stream) < 0)
         goto error;
+    r->audio = care_audio_start();
+    if (!r->audio)
+        fprintf(stderr, "CARE_CLIP microphone worker unavailable\n");
     if (pthread_create(&r->control, NULL, control_worker, r) != 0)
         goto error;
     if (pthread_create(&r->upload, NULL, upload_worker, r) != 0) {
@@ -408,6 +435,7 @@ struct care_record *care_record_start(const char *base, const char *authorizatio
     }
     return r;
 error:
+    care_audio_stop(r->audio);
     care_history_destroy(r->history);
     free(r);
     return NULL;
@@ -427,6 +455,7 @@ void care_record_stop(struct care_record *r)
     atomic_store(&r->stopping, true);
     pthread_join(r->control, NULL);
     pthread_join(r->upload, NULL);
+    care_audio_stop(r->audio);
     care_history_destroy(r->history);
     free(r);
 }

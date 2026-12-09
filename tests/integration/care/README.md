@@ -8,7 +8,7 @@
 2. 家属手机打开 `http://<Hub 局域网地址>:18878/care`，输入家属配对码，并保持网页在前台。
 3. 跌倒检测为每个人建立独立轨迹。EdgeFallKit 先根据髋部下坠与躯干姿态建立疑似状态，再用固定的 RK3576 时序权重确认。采集时间轴上至少需要三帧可信近地观测，首尾相隔至少 400 毫秒。确认后 RV1106 弹出「需要帮助吗？」。点「我没事」会同时取消提醒和录像留存，点「需要帮助」立即通知。默认 20 秒未回应，家属页面显示「我来处理」。家属点接手后，板端显示「家属已接手」。
 4. Hub 的 `gsytrace@playback.service` 会记录 `CARE_FALL_CANDIDATE` 和 `CARE_LIVE_EVENT`，分别记录 EdgeFallKit 判定和事件落库。授权的板端接口 `GET /api/care/stream` 提供候选计数和时刻。长时间断流会重置跟踪。遮挡和未观察到完整动作仍可能漏检。
-5. 已上报的跌倒以原始姿态判定帧为中心取前后各 10 秒，保存到 RV1106 的 `/mnt/sdcard/care-events`。文件是静音 MJPEG AVI，上传后在 RK3576 转成 H.264 MP4。家属登录后可在事件卡片打开回放。片段不全时页面会显示提示，采集画面继续推流。
+5. 已上报的跌倒以原始姿态判定帧为中心取前后各 10 秒，保存到 RV1106 的 `/mnt/sdcard/care-events`。文件是MJPEG 视频与 16 kHz 单声道 PCM 现场原声交织的 AVI，上传后在 RK3576 转成 H.264 + AAC MP4。家属登录后可在事件卡片打开回放。片段不全时页面会显示提示，采集画面继续推流。
 6. 无人警告只累计 UTC+8 的 08:00–22:00。夜间暂停累计，画面不可判断时中断。再次检测到任何人后结束这一轮。累计 5 小时且 Qwen 确认后，直接在家属页显示「长时间未检测到人」。计时范围是摄像头视野。
 
 小屏和连续推流共用 RV1106 的摄像头。预览通过本机套接字取当前 JPEG 帧，不经 Hub 或 SD 卡。检测提示来自 Hub 的已处理画面，略晚于本地预览。出现确认或回执弹窗时，弹窗覆盖整个预览，返回后继续显示实时画面。
@@ -28,7 +28,7 @@ journalctl -u gsytrace@playback.service -n 20 --no-pager
 - RK3576 的 `/etc/gsytrace/care-hub.env` 需要设置 `GSY_CARE_DB=/var/lib/gsytrace/care.db` 和互不相同的 `GSY_CARE_BOARD_TOKEN`、`GSY_CARE_FAMILY_TOKEN`。每个码分别生成至少 16 个随机 URL 安全字符，配置文件权限设为 0600。
 - RV1106 的 `/etc/gsytrace/care-board.env` 设置 `GSY_CARE_HUB_URL=http://<Hub>:18878` 和 `GSY_CARE_BOARD_TOKEN_FILE=/etc/gsytrace/care-board.token`。将板端配对码单独写入权限 0600 的文件。在同一个 env 文件中设置 `GSY_CARE_CONTINUOUS=1`。
 - 在 RK3576 安装课程包后，按姿态工具说明准备 YOLO11n-Pose FP16 权重，运行发布目录的 `./install-care-pose /path/to/yolo11n_pose_rawhead_fp16.rk3576.rknn EXPECTED_SHA256`。它校验权重并编译。将 `GSY_CARE_CONTINUOUS=1` 写入 `/etc/gsytrace/care-detector.env`，再激活该版本。连续推理由 Hub 的 playback 服务管理。[姿态工具及模型来源](../../../hub/gsytrace/models/pose/README.md)
-- 在 RK3576 的发布目录运行 `./install-care-qwen`，复用已校验的 Qwen3.5-0.8B 和 RKLLM 运行时。资源默认从 `/opt/gsytrace/vlm-runtime` 取得。安装后在 `/etc/gsytrace/care-detector.env` 设置 `GSY_CARE_SEMANTICS=1` 并启动该发布。事件回放需要 Hub 提供 `ffprobe` 和支持 `libx264` 的 FFmpeg。
+- 在 RK3576 的发布目录运行 `./install-care-qwen`，复用已校验的 Qwen3.5-0.8B 和 RKLLM 运行时。资源默认从 `/opt/gsytrace/vlm-runtime` 取得。安装后在 `/etc/gsytrace/care-detector.env` 设置 `GSY_CARE_SEMANTICS=1` 并启动该发布。事件回放需要 Hub 提供 `ffprobe` 和支持 AAC 编码和 `libx264` 的 FFmpeg。
 - 单个视频可先在板上回放验证。默认只打印结果。样片可用 GMDCSA-24 的模拟跌倒与日常活动片段。[数据集与署名](https://doi.org/10.5281/zenodo.11216408)
 - 在仓库根目录运行 `PYTHONPATH=hub python3 -B -m unittest discover -s tests/hub`。装有 Playwright 和 Chromium 的电脑可运行 `node tests/integration/care/family_browser.cjs`。测试会创建临时数据库，验证取消、网页接手、离线重试及同一事件的板端回执。
 

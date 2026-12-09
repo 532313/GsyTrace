@@ -128,6 +128,32 @@ class CareClipTests(unittest.TestCase):
         self.assertEqual(list((self.root/'clips').iterdir()), [])
 
     @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg is required')
+    def test_fall_audio_survives_authorized_playback(self):
+        fixture = self.root / 'with-microphone.avi'
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=s=640x360:r=8',
+                        '-f', 'lavfi', '-i', 'sine=frequency=700:sample_rate=16000',
+                        '-t', '0.5', '-c:v', 'mjpeg', '-threads', '1', '-c:a', 'pcm_s16le',
+                        str(fixture)], check=True, timeout=10)
+        event = self.fall()
+        self.now += 20
+        path = '/api/care/clip/' + event['id']
+        self.assertEqual(self.request(path, self.board, body=fixture.read_bytes(),
+                                      headers=self.upload_headers())[0], 201)
+        status, media = self.request(path, self.family)
+        self.assertEqual(status, 200)
+        output = self.root / 'download.mp4'
+        output.write_bytes(media)
+        streams = json.loads(subprocess.check_output([
+            'ffprobe', '-v', 'error', '-show_entries', 'stream=codec_name,sample_rate,channels',
+            '-of', 'json', str(output)], timeout=5))['streams']
+        self.assertEqual(streams, [dict(codec_name='h264'),
+                                   dict(codec_name='aac', channels=1, sample_rate='16000')])
+        pcm = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', str(output),
+                                       '-map', '0:a:0', '-f', 's16le', '-'], timeout=5)
+        self.assertGreater(len(pcm), 0)
+        self.assertTrue(any(pcm))
+
+    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg is required')
     def test_received_avi_has_authenticated_playback_and_idempotent_retries(self):
         fixture = self.root / 'input.avi'
         subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=s=640x360:r=8',

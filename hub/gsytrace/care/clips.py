@@ -63,13 +63,16 @@ class CareClips:
         try:
             probe = subprocess.run([
                 'ffprobe', '-v', 'error', '-f', 'avi', '-protocol_whitelist', 'file',
-                '-show_entries', 'stream=codec_name,codec_type,width,height,r_frame_rate:format=duration',
+                '-show_entries', 'stream=codec_name,codec_type,width,height,r_frame_rate,sample_rate,channels:format=duration',
                 '-of', 'json', str(source),
             ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=6)
             info = json.loads(probe.stdout)
             streams = info['streams']
             duration = float(info['format']['duration'])
-            if (len(streams) != 1 or not 0 < duration <= 20.5
+            audio_ok = len(streams) == 2 and streams[1] == dict(
+                codec_name='pcm_s16le', codec_type='audio', sample_rate='16000',
+                channels=1, r_frame_rate='0/0')
+            if ((len(streams) != 1 and not audio_ok) or not 0 < duration <= 20.5
                     or abs(duration - span_us / 1_000_000) > .375
                     or streams[0] != dict(codec_name='mjpeg', codec_type='video',
                                           width=640, height=360, r_frame_rate='8/1')):
@@ -77,7 +80,7 @@ class CareClips:
             subprocess.run([
                 'ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-f', 'avi',
                 '-protocol_whitelist', 'file', '-threads', '1', '-i', str(source),
-                '-map', '0:v:0', '-an', '-c:v', 'libx264', '-threads', '2', '-preset', 'ultrafast',
+                '-map', '0:v:0', '-map', '0:a:0?', '-c:a', 'aac', '-b:a', '48k', '-c:v', 'libx264', '-threads', '2', '-preset', 'ultrafast',
                 '-pix_fmt', 'yuv420p', '-fps_mode', 'passthrough', '-movflags', '+faststart',
                 '-fs', str(MAX_PLAYBACK), '-f', 'mp4', str(destination),
             ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=15)
