@@ -4,6 +4,7 @@ import bisect
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import struct
 import subprocess
@@ -277,6 +278,23 @@ class HubServer(ThreadingHTTPServer):
                 print("CARE_TIMER_ERROR", str(error), flush=True)
 
 
+def single_byte_range(header, size):
+    """Return [start, stop), or None to serve the full file for unsupported ranges."""
+    match = re.fullmatch(r'bytes=([0-9]*)-([0-9]*)', header.strip(), re.IGNORECASE)
+    if not match or not any(match.groups()):
+        return None
+    first, last = match.groups()
+    if first:
+        start = int(first)
+        stop = min(int(last) + 1, size) if last else size
+    else:
+        start = max(0, size - int(last))
+        stop = size
+    if start >= stop:
+        raise ValueError("Unsatisfiable byte range")
+    return start, stop
+
+
 class ClipHandler(BaseHTTPRequestHandler):
     disable_nagle_algorithm = True
 
@@ -286,7 +304,7 @@ class ClipHandler(BaseHTTPRequestHandler):
             return
         super().log_request(code, size)
 
-    def response_headers(self, status, content_type, length):
+    def response_headers(self, status, content_type, length, extra_headers=()):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(length))
@@ -294,8 +312,10 @@ class ClipHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy",
                          "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                         "connect-src 'self'; img-src data:; media-src blob:; frame-ancestors 'none'; "
+                         "connect-src 'self'; img-src data:; media-src 'self' blob:; frame-ancestors 'none'; "
                          "base-uri 'none'; form-action 'none'")
+        for key, value in extra_headers:
+            self.send_header(key, value)
         self.end_headers()
 
     def respond(self, status, payload, content_type):
@@ -306,21 +326,35 @@ class ClipHandler(BaseHTTPRequestHandler):
             pass
 
     def respond_file(self, stream, content_type):
-        self.connection.settimeout(8)
-        self.response_headers(200, content_type, os.fstat(stream.fileno()).st_size)
+        size = os.fstat(stream.fileno()).st_size
+        headers = [('Accept-Ranges', 'bytes')]
+        requested = self.headers.get_all('Range', [])
+        selected = None
+        # With no ETag or Last-Modified validator, If-Range requires a full response.
+        if len(requested) == 1 and 'If-Range' not in self.headers:
+            try:
+                selected = single_byte_range(requested[0], size)
+            except ValueError:
+                headers.append(('Content-Range', f'bytes */{size}'))
+                self.response_headers(416, content_type, 0, headers)
+                return
+        start, stop = selected if selected is not None else (0, size)
+        if selected is not None:
+            headers.append(('Content-Range', f'bytes {start}-{stop - 1}/{size}'))
+        stream.seek(start)
+        remaining = stop - start
+        # Bound each write; a slow reader can keep making progress beyond 20 seconds.
+        self.connection.settimeout(20)
         try:
-            deadline = time.monotonic() + 20
-            while True:
-                block = stream.read(64 * 1024)
+            self.response_headers(206 if selected is not None else 200, content_type, remaining, headers)
+            while remaining:
+                block = stream.read(min(remaining, 64 * 1024))
                 if not block:
                     return
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return
-                self.connection.settimeout(remaining)
                 self.wfile.write(block)
+                remaining -= len(block)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
-            pass
+            self.close_connection = True
 
     def respond_json(self, status, value):
         self.respond(status, json.dumps(value, ensure_ascii=False).encode(), "application/json; charset=utf-8")

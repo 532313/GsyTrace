@@ -39,7 +39,7 @@ class CareClipTests(unittest.TestCase):
         self.addCleanup(thread.join)
         self.addCleanup(self.server.shutdown)
 
-    def request(self, path, token=None, *, body=None, headers=None):
+    def exchange(self, path, token=None, *, body=None, headers=None):
         headers = dict(headers or {})
         if token is not None:
             headers['Authorization'] = 'Bearer ' + token
@@ -50,9 +50,13 @@ class CareClipTests(unittest.TestCase):
             data = reply.read()
             if reply.getheader('Content-Type', '').startswith('application/json'):
                 data = json.loads(data)
-            return reply.status, data
+            return reply.status, reply.headers, data
         finally:
             connection.close()
+
+    def request(self, path, token=None, **kwargs):
+        status, _, data = self.exchange(path, token, **kwargs)
+        return status, data
 
     def fall(self):
         return self.store.create('fall', 20, capture=(self.boot, self.stream, self.anchor))
@@ -67,6 +71,51 @@ class CareClipTests(unittest.TestCase):
 
     def jobs(self, token, headers=None):
         return self.request('/api/care/clips', token, headers=self.scope if headers is None else headers)
+
+    def test_family_clip_can_stream_and_seek_with_authorized_byte_ranges(self):
+        event_id = self.fall()['id']
+        self.store.action(event_id, 'help')
+        path = '/api/care/clip/' + event_id
+        _, page_headers, _ = self.exchange('/care')
+        self.assertIn("media-src 'self' blob:", page_headers['Content-Security-Policy'])
+        media = bytes(range(256)) * 600
+        self.server.care.clips.path(event_id).write_bytes(media)
+        self.store.clip_ready(event_id, (self.boot, self.stream), complete=True,
+                              start_us=self.anchor-10_000_000, end_us=self.anchor+10_000_000,
+                              digest='a' * 64)
+        for header, start, end in [
+            ('bytes=0-1', 0, 2),
+            ('bytes=1024-70000', 1024, 70001),
+            ('bytes=130000-', 130000, len(media)),
+            ('bytes=-128', len(media)-128, len(media)),
+            ('bytes=-999999', 0, len(media)),
+            ('bytes=153599-999999', len(media)-1, len(media)),
+        ]:
+            with self.subTest(header=header):
+                status, h, data = self.exchange(path, self.family, headers={'Range': header})
+                self.assertEqual((status, data), (206, media[start:end]))
+                self.assertEqual(h['Content-Range'], f'bytes {start}-{end-1}/{len(media)}')
+                self.assertEqual(int(h['Content-Length']), end-start)
+                self.assertEqual(h['Content-Type'], 'video/mp4')
+                self.assertEqual(h['Accept-Ranges'], 'bytes')
+                self.assertEqual(h['Cache-Control'], 'no-store')
+        for header in ('bytes=153600-', 'bytes=10-2', 'bytes=-0'):
+            with self.subTest(header=header):
+                status, h, data = self.exchange(path, self.family, headers={'Range': header})
+                self.assertEqual((status, data), (416, b''))
+                self.assertEqual(h['Content-Range'], f'bytes */{len(media)}')
+        for headers in ({}, {'Range': 'bytes=0-1,3-4'}, {'Range': 'other=1-3'},
+                        {'Range': 'bytes=0-1', 'If-Range': '"old"'}):
+            with self.subTest(headers=headers):
+                status, h, data = self.exchange(path, self.family, headers=headers)
+                self.assertEqual((status, data), (200, media))
+                self.assertIsNone(h['Content-Range'])
+                self.assertEqual(h['Accept-Ranges'], 'bytes')
+                self.assertEqual(h['Cache-Control'], 'no-store')
+        for token in (None, self.board):
+            status, h, _ = self.exchange(path, token, headers={'Range': 'bytes=999999-'})
+            self.assertEqual(status, 401)
+            self.assertIsNone(h['Content-Range'])
 
     def test_pending_and_cancelled_falls_never_dispatch_or_accept_upload(self):
         event = self.fall()

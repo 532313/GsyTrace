@@ -26,7 +26,8 @@ function stopClip(){
   if(!active)return;
   const {controller,video,url,card}=active;
   active=null;
-  controller.abort();video.pause();video.removeAttribute('src');video.load();video.remove();
+  if(controller)controller.abort();
+  video.pause();video.removeAttribute('src');video.load();video.remove();
   if(url)URL.revokeObjectURL(url);
   card.message.textContent='';card.play.hidden=false;
 }
@@ -34,20 +35,34 @@ async function playClip(card){
   stopClip();
   const video=document.createElement('video');
   video.controls=true;video.playsInline=true;
-  const session={card,video,controller:new AbortController(),url:null};
+  const session={card,video,controller:null,url:null};
   active=session;card.play.hidden=true;card.message.textContent='Loading recording…';
-  card.node.append(video);
-  try{
-    const response=await fetch('/api/care/clip/'+encodeURIComponent(card.id),{
-      headers:headers(),cache:'no-store',signal:session.controller.signal});
-    if(!response.ok)throw new Error();
-    const blob=await response.blob();
-    if(active!==session)return;
-    session.url=URL.createObjectURL(blob);video.src=session.url;
-    card.message.textContent=card.complete?'':'Some footage is missing from this recording.';
-    video.play().catch(()=>{});
-  }catch(error){
+  const failed=()=>{
     if(active===session){stopClip();card.message.textContent='Recording unavailable. Tap to retry.'}
+  };
+  video.addEventListener('loadeddata',()=>{
+    if(active===session)card.message.textContent=card.complete?'':'Some footage is missing from this recording.';
+  },{once:true});
+  video.addEventListener('error',failed,{once:true});
+  card.node.append(video);
+  const path='/api/care/clip/'+encodeURIComponent(card.id);
+  try{
+    if(form){
+      // The paired LAN endpoint requires a bearer header on the request.
+      session.controller=new AbortController();
+      const response=await fetch(path,{headers:headers(),cache:'no-store',signal:session.controller.signal});
+      if(!response.ok)throw new Error();
+      const blob=await response.blob();
+      if(active!==session)return;
+      session.url=URL.createObjectURL(blob);video.src=session.url;
+    }else{
+      // The family gateway authenticates native media requests, including byte ranges.
+      video.src=path;
+    }
+    await video.play();
+  }catch(error){
+    // Browsers that require another gesture expose their own Play control.
+    if(error.name!=='NotAllowedError')failed();
   }
 }
 function element(tag,text){const node=document.createElement(tag);node.textContent=text;return node}

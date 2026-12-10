@@ -1,4 +1,4 @@
-/* Run from a machine with Node 18+, Playwright and its Chromium installed:
+/* Run with Node 18+, FFmpeg (libx264/AAC), Playwright and its Chromium installed:
  * node tests/integration/care/family_browser.cjs
  * Use CARE_BROWSER_CHANNEL=chrome to use an installed Chrome instead.
  */
@@ -32,6 +32,66 @@ function waitForHub(server) {
       reject(new Error('Hub exited with ' + code));
     });
   });
+}
+
+async function checkPlayer({ page, origin, first, second, fixture, familyToken, publicHtml }) {
+  const paired = publicHtml === undefined;
+  const records = [{ ...first, source: 'fall', clip: { status: 'queued' } }];
+  const requests = [];
+  let failSecond = true;
+  await page.route('**/api/care/family', route => route.fulfill({ json: { events: records } }));
+  await page.route('**/api/care/clip/*', async route => {
+    const req = route.request();
+    const auth = await req.headerValue('authorization');
+    requests.push({ type: req.resourceType(), auth, range: await req.headerValue('range') });
+    if (paired && auth !== 'Bearer ' + familyToken) return route.fulfill({ status: 401 });
+    if (failSecond && req.url().endsWith('/' + second.id)) return route.fulfill({ status: 503 });
+    const headers = { 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes' };
+    const range = requests.at(-1).range;
+    if (!range) return route.fulfill({ headers, body: fixture });
+    const match = /^bytes=(\d+)-(\d*)$/.exec(range);
+    const start = match ? Number(match[1]) : fixture.length;
+    const end = match?.[2] ? Math.min(Number(match[2]), fixture.length - 1) : fixture.length - 1;
+    if (start > end) return route.fulfill({ status: 416 });
+    headers['Content-Range'] = `bytes ${start}-${end}/${fixture.length}`;
+    return route.fulfill({ status: 206, headers, body: fixture.subarray(start, end + 1) });
+  });
+  if (!paired) {
+    await page.route(origin + '/care', route => route.fulfill({ contentType: 'text/html', body: publicHtml }));
+    await page.goto(origin + '/care');
+    assert.equal(await page.getByLabel('Caregiver pairing code').count(), 0);
+  }
+  const cards = page.locator('article');
+  const play = card => card.getByRole('button', { name: 'Play recording' });
+  await page.getByText('Preparing video…').waitFor();
+  records[0].clip = { status: 'ready', complete: true };
+  await play(cards.first()).click();
+  const video = await cards.first().locator('video').elementHandle();
+  await page.waitForFunction(v => v.videoWidth > 0 && v.currentTime > 0, video);
+  const src = await video.evaluate(v => v.currentSrc);
+  if (paired) assert.ok(src.startsWith('blob:'), 'LAN uses an authenticated fetch');
+  else assert.equal(src, origin + '/api/care/clip/' + first.id);
+  const before = await video.evaluate(v => v.currentTime);
+  records.unshift({ ...second, source: 'fall', clip: { status: 'ready', complete: true } });
+  await cards.nth(1).waitFor();
+  assert.ok(await video.evaluate((v, t) => v.closest('article') === document.querySelectorAll('article')[1]
+    && !v.paused && v.currentTime > t, before), 'playback advances while new alerts arrive');
+  await play(cards.first()).click();
+  await cards.first().getByText('Recording unavailable. Tap to retry.').waitFor();
+  assert.equal(await video.evaluate(v => v.isConnected), false, 'previous player closed');
+  failSecond = false;
+  await play(cards.first()).click();
+  await page.waitForFunction(() => document.querySelector('article video')?.currentTime > 0);
+  assert.equal(await page.locator('article video').count(), 1);
+  assert.equal(await page.getByText('Living room', { exact: true }).count(), 1);
+  assert.ok(requests.length >= 3);
+  if (paired) {
+    assert.ok(requests.every(r => r.auth === 'Bearer ' + familyToken && r.type === 'fetch'));
+  } else {
+    assert.ok(requests.every(r => r.auth === null && r.type === 'media'));
+    assert.ok(requests.some(r => r.range), 'Chromium used native byte-range playback');
+  }
+  console.log('PASS ' + (paired ? 'paired LAN' : 'public gateway') + ' playback, polling, switching and retry');
 }
 
 async function main() {
@@ -110,25 +170,19 @@ async function main() {
     assert.equal(await accept.count(), 0);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     assert.deepEqual(pageErrors, []);
-    // Simulate queued -> ready and a newer alert arriving during playback.
-    const records = [{...pending, source:'fall', clip:{status:'queued'}}];
-    await page.route('**/api/care/family', route => route.fulfill({json:{events:records}}));
-    await page.route('**/api/care/clip/*', route => route.fulfill({
-      contentType:'video/mp4', body:Buffer.from('fixture')}));
-    await page.getByText('Preparing video…').waitFor();
-    const firstCard = await page.locator('article').first().elementHandle();
-    records[0].clip = {status:'ready', complete:true};
-    await page.getByRole('button', {name:'Play recording'}).click();
-    const firstVideo = await firstCard.waitForSelector('video[src^="blob:"]');
-    records.unshift({...next, source:'fall', clip:{status:'ready', complete:true}});
-    await page.locator('article').nth(1).waitFor();
-    assert.ok(await firstVideo.evaluate(v=>v.isConnected && v.closest('article')===document.querySelectorAll('article')[1]));
-    await page.locator('article').first().getByRole('button', {name:'Play recording'}).click();
-    assert.equal(await firstVideo.evaluate(v=>v.isConnected),false);
-    assert.equal(await page.locator('article video').count(),1);
-    assert.equal(await page.getByText('Living room',{exact:true}).count(),1);
+    const clipFile = path.join(dir, 'fixture.mp4');
+    execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=96x64:r=8',
+      '-f', 'lavfi', '-i', 'anullsrc=r=16000:cl=mono', '-t', '12', '-c:v', 'libx264',
+      '-c:a', 'aac', '-movflags', '+faststart', clipFile]);
+    const inputs = { page, origin, first: pending, second: next, familyToken, fixture: fs.readFileSync(clipFile) };
+    await checkPlayer(inputs);
+    await page.close();
+    const publicPage = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    publicPage.on('pageerror', error => pageErrors.push(error.message));
+    const publicHtml = execFileSync(python, ['-Bc', 'from gsytrace.care.page import PUBLIC_CARE_PAGE; print(PUBLIC_CARE_PAGE)'],
+      { env, cwd: root, encoding: 'utf8' });
+    await checkPlayer({ ...inputs, page: publicPage, publicHtml });
     assert.deepEqual(pageErrors, []);
-    console.log('PASS inline player survives polling and new cards, then switches to another event');
     console.log('PASS timeout, immediate help, automatic rearming and read-only family history');
   } finally {
     if (browser) await browser.close();
