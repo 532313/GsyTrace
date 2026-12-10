@@ -201,6 +201,8 @@ class CareAPI:
                     raise CareError(405, 'Request method not allowed.')
                 handler.respond_json(200, self.live.status())
                 return True
+            if path == FAMILY and handler.command != 'GET':
+                raise CareError(405, 'Family alerts are read-only.')
             if handler.command == 'GET':
                 if path == BOARD:
                     sample = None
@@ -217,7 +219,7 @@ class CareAPI:
                         if sample:
                             self.live.note_clock(*sample)
                         event = result['event']
-                        if (event and event['state'] in ('cancelled', 'acknowledged') and
+                        if (event and event['state'] == 'cancelled' and
                                 self.store.clock() * 1000 - event['updated_ms'] > 120000):
                             result['event'] = None
                         result.update(self.live.board_status())
@@ -234,8 +236,7 @@ class CareAPI:
                     raise CareError(400, 'Invalid request.')
                 if str(UUID(data['id'])) != data['id']:
                     raise CareError(400, 'Invalid alert ID.')
-                allowed = ('cancel','help') if path == BOARD else ('ack',)
-                if data['action'] not in allowed:
+                if data['action'] not in ('cancel', 'help'):
                     raise CareError(403, 'This action is not allowed.')
                 result = {'event': self.store.action(data['id'], data['action'])}
             handler.respond_json(200, result)

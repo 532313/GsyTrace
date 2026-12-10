@@ -162,9 +162,9 @@ def verify_care(frames, stamps, event_times, *, cancel):
             if (len(family) != 1 or family[0]['id'] != event['id'] or family[0]['state'] != 'notified'
                     or len(jobs) != 1 or jobs[0]['frame_us'] != capture_us):
                 raise RuntimeError('the missed response did not expose the matching clip request and alert')
-            event = store.action(event['id'], 'ack')
-            if store.board()['state'] != 'acknowledged':
-                raise RuntimeError('care acknowledgement did not reach the resident')
+            event = family[0]
+            if store.board() is not None or store.create('fall', 20, only_if_idle=True) is None:
+                raise RuntimeError('a reported fall blocked the next detection')
         return {'event': True, 'processed': status['processed'], 'capture_us': capture_us,
                 'confirmation_window_ms': window_ms, 'verified_final_state': event['state']}
 

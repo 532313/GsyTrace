@@ -31,20 +31,16 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.family(), [])
         self.assertEqual(self.store.board()['state'], 'cancelled')
 
-    def test_restart_deadline_and_receipt(self):
-        event = self.store.create('test', 5)
-        self.now += 5
+    def test_timeout_releases_next_fall_after_restart(self):
+        first = self.store.create('fall', 20, only_if_idle=True)
+        self.now += 20
         store = CareStore(self.db, lambda: self.now)
         with self.assertRaises(CareError) as late:
-            store.action(event['id'], 'cancel')
+            store.action(first['id'], 'cancel')
         self.assertEqual(late.exception.status, 409)
-        self.assertEqual(store.family()[0]['state'], 'notified')
-        self.now += 3
-        store.action(event['id'], 'ack')
-        self.now += 4
-        self.assertEqual(store.action(event['id'], 'ack')['updated_ms'], 508000)
-        self.assertEqual(self.store.board()['state'], 'acknowledged')
-        self.assertEqual(self.store.board()['remaining_s'], 0)
+        self.assertEqual(store.family()[0]['id'], first['id'])
+        self.assertIsNone(store.board())
+        self.assertIsNotNone(store.create('fall', 20, only_if_idle=True))
 
     def test_help_and_concurrent_repeat_detection(self):
         def create(_):
@@ -54,17 +50,16 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(len(ids), 1)
         event_id = ids.pop()
         self.assertEqual(self.store.action(event_id, 'help')['state'], 'notified')
-        self.store.action(event_id, 'ack')
-        self.assertEqual(self.store.action(event_id, 'help')['state'], 'acknowledged')
+        self.assertEqual(self.store.action(event_id, 'help')['state'], 'notified')
         self.assertEqual(create(0), event_id)
         self.assertEqual(len(self.store.family()), 1)
 
-    def test_two_events_keep_separate_receipts(self):
+    def test_help_releases_next_event_while_first_is_in_family_history(self):
         first = self.store.create('test', 10)
         self.store.action(first['id'], 'help')
-        second = self.store.create('test', 10)
+        second = self.store.create('test', 10, only_if_idle=True)
         self.assertEqual(self.store.board()['id'], second['id'])
-        self.store.action(first['id'], 'ack')
+        self.assertEqual(self.store.family()[0]['id'], first['id'])
         self.assertEqual(self.store.board()['id'], second['id'])
 
     def test_absence_episode_only_reports_once_until_presence_clears_it(self):
@@ -81,7 +76,7 @@ class StoreTests(unittest.TestCase):
 
         restarted = CareStore(self.db, lambda: self.now)
         self.assertTrue(restarted.absence_open())
-        restarted.action(first['id'], 'ack')
+        self.assertIsNone(restarted.board())
         self.assertEqual(restarted.create_absence('absence:after-ack')['id'], first['id'])
         restarted.clear_absence()
         self.assertFalse(restarted.absence_open())
@@ -100,12 +95,11 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.board()['id'], fall['id'])
         self.assertIsNone(self.store.create('fall', 20, only_if_idle=True))
         self.store.action(fall['id'], 'help')
-        self.store.action(fall['id'], 'ack')
+        self.assertIsNone(self.store.board())
         with self.assertRaises(CareError) as ignored:
             self.store.action(warning['id'], 'help')
         self.assertEqual(ignored.exception.status, 403)
-        self.store.action(warning['id'], 'ack')
-        self.assertEqual(self.store.board()['id'], fall['id'])
+        self.assertIsNotNone(self.store.create('fall', 20, only_if_idle=True))
 
     def test_migrates_the_old_schema_and_keeps_existing_event_state(self):
         legacy = self.db.with_name('legacy.db')
@@ -199,15 +193,15 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.request(fp)[0], 401)
         self.assertEqual(self.request(fp, self.family), (200, {'events': []}))
         self.assertEqual(self.request(bp, self.board)[1]['event']['source'], 'test')
-        self.assertEqual(self.request(fp, self.family, {'id':event['id'],'action':'cancel'})[0], 403)
+        self.assertEqual(self.request(fp, self.family, {'id':event['id'],'action':'cancel'})[0], 405)
         self.assertEqual(self.request(bp, self.board, {'id':event['id'],'action':'ack'})[0], 403)
-        self.assertEqual(self.request(fp, self.family, {'id':event['id'],'action':'ack'})[0], 409)
+        self.assertEqual(self.request(fp, self.family, {'id':event['id'],'action':'ack'})[0], 405)
         self.now += 11
         self.assertEqual(self.request(fp, self.family)[1]['events'][0]['state'], 'notified')
         action = {'id':event['id'],'action':'ack'}
         self.assertEqual(self.request(fp, self.family, action, {'Origin':'http://another.test'})[0], 403)
-        self.assertEqual(self.request(fp, self.family, action)[1]['event']['state'], 'acknowledged')
-        self.assertEqual(self.request(bp, self.board)[1]['event']['state'], 'acknowledged')
+        self.assertEqual(self.request(fp, self.family, action)[0], 405)
+        self.assertIsNone(self.request(bp, self.board)[1]['event'])
 
     def test_absence_uses_family_api_without_appearing_on_board(self):
         bp, fp = '/api/care/board', '/api/care/family'
@@ -216,8 +210,7 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.request(fp, self.family), (200, {'events': [event]}))
         self.assertEqual(self.request(bp, self.board, {'id': event['id'], 'action': 'help'})[0], 403)
         status, body = self.request(fp, self.family, {'id': event['id'], 'action': 'ack'})
-        self.assertEqual(status, 200)
-        self.assertEqual(body['event']['state'], 'acknowledged')
+        self.assertEqual(status, 405)
         self.assertIsNone(self.request(bp, self.board)[1]['event'])
 
     def test_public_view_contains_no_event_or_token(self):

@@ -2,6 +2,7 @@
 import http.client
 import json
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -84,7 +85,9 @@ class CareClipTests(unittest.TestCase):
     def test_acknowledged_clip_still_queues_only_for_its_owner(self):
         event = self.fall()
         self.now += 20
-        self.store.action(event['id'], 'ack')
+        # Persisted by releases that requested a family receipt.
+        with sqlite3.connect(self.store.db) as db:
+            db.execute("UPDATE care_events SET state='acknowledged' WHERE id=?", (event['id'],))
         self.assertEqual(self.jobs(self.family)[0], 401)
         self.assertEqual(self.jobs(self.board, {})[0], 400)
         wrong_stream = dict(self.scope, **{'X-Gsy-Stream-Id': str(uuid4())})

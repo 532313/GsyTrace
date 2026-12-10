@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""Repeat the resident's voice during the 20-second fall response window."""
+import sys
+import wave
+
+voice_path, output_path = sys.argv[1:]
+with wave.open(voice_path, 'rb') as voice:
+    if (voice.getnchannels(), voice.getsampwidth(), voice.getframerate()) != (1, 2, 16000):
+        raise ValueError('fall prompt requires mono 16-bit PCM at 16 kHz')
+    rate = voice.getframerate()
+    speech = voice.readframes(voice.getnframes())
+
+if not speech:
+    raise ValueError('fall prompt is empty')
+
+with wave.open(output_path, 'wb') as output:
+    output.setparams((1, 2, rate, 0, 'NONE', 'not compressed'))
+    # At 16-bit mono, half a second of silence occupies rate bytes.
+    pause = bytes(rate)
+    window_bytes = 20 * rate * 2
+    output.writeframesraw(speech[:window_bytes])
+    remaining = window_bytes - len(speech)
+    while remaining >= len(pause) + len(speech):
+        output.writeframesraw(pause)
+        output.writeframesraw(speech)
+        remaining -= len(pause) + len(speech)

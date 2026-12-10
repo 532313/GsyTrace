@@ -77,7 +77,7 @@ async function main() {
     await page.getByText('Please re-enter the caregiver pairing code.').waitFor();
     await pairingCode.fill(familyToken);
     await connect.click();
-    const empty = page.getByText('No alerts awaiting a response', { exact: true });
+    const empty = page.getByText('No reported alerts', { exact: true });
     await empty.waitFor();
     inject(30);
     const cancelled = await board();
@@ -95,27 +95,41 @@ async function main() {
     const pending = await board();
     assert.equal(pending.state, 'pending');
     const accept = page.getByRole('button', { name: 'I’ll respond', exact: true });
-    await accept.waitFor({ timeout: 15000 });
-    assert.equal((await board()).state, 'notified');
-    await page.getByRole('heading', { name: 'Test alert', exact: true }).waitFor();
+    await page.locator('article').first().waitFor();
+    assert.equal(await accept.count(), 0);
+    assert.equal(await board(), null);
     const eventTime = await page.locator('time').textContent();
     assert.equal(eventTime, await page.evaluate(ts => new Date(ts).toLocaleString('en'), pending.created_ms));
-    // A disconnected caregiver must never create a receipt. Keep the real Hub online.
     await page.context().setOffline(true);
-    const failedClick = page.waitForEvent('requestfailed', request =>
-      request.url() === origin + '/api/care/family' && request.method() === 'POST');
-    await accept.click();
-    await failedClick;
-    assert.equal((await board()).state, 'notified');
+    inject(30);
+    const next = await board();
+    await board({ id: next.id, action: 'help' });
+    assert.equal(await board(), null);
     await page.context().setOffline(false);
-    await accept.click();
-    await page.getByText('Living room · Acknowledged', { exact: true }).waitFor();
-    const acknowledged = await board();
-    assert.equal(acknowledged.id, pending.id);
-    assert.equal(acknowledged.state, 'acknowledged');
+    await page.locator('article').nth(1).waitFor();
+    assert.equal(await accept.count(), 0);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     assert.deepEqual(pageErrors, []);
-    console.log('PASS timeout, disconnected acknowledgement, browser reconnection and board receipt');
+    // Simulate queued -> ready and a newer alert arriving during playback.
+    const records = [{...pending, source:'fall', clip:{status:'queued'}}];
+    await page.route('**/api/care/family', route => route.fulfill({json:{events:records}}));
+    await page.route('**/api/care/clip/*', route => route.fulfill({
+      contentType:'video/mp4', body:Buffer.from('fixture')}));
+    await page.getByText('Preparing video…').waitFor();
+    const firstCard = await page.locator('article').first().elementHandle();
+    records[0].clip = {status:'ready', complete:true};
+    await page.getByRole('button', {name:'Play recording'}).click();
+    const firstVideo = await firstCard.waitForSelector('video[src^="blob:"]');
+    records.unshift({...next, source:'fall', clip:{status:'ready', complete:true}});
+    await page.locator('article').nth(1).waitFor();
+    assert.ok(await firstVideo.evaluate(v=>v.isConnected && v.closest('article')===document.querySelectorAll('article')[1]));
+    await page.locator('article').first().getByRole('button', {name:'Play recording'}).click();
+    assert.equal(await firstVideo.evaluate(v=>v.isConnected),false);
+    assert.equal(await page.locator('article video').count(),1);
+    assert.equal(await page.getByText('Living room',{exact:true}).count(),1);
+    assert.deepEqual(pageErrors, []);
+    console.log('PASS inline player survives polling and new cards, then switches to another event');
+    console.log('PASS timeout, immediate help, automatic rearming and read-only family history');
   } finally {
     if (browser) await browser.close();
     if (server.exitCode === null && !server.signalCode) {

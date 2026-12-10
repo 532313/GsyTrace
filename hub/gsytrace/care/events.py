@@ -112,7 +112,7 @@ class CareStore:
                 return self.present(row, now)
             if only_if_idle and conn.execute(
                     """SELECT 1 FROM care_events WHERE source IN ('test','fall')
-                       AND state IN ('pending','notified') LIMIT 1""").fetchone():
+                       AND state='pending' LIMIT 1""").fetchone():
                 return None
             event = self.insert_event(conn, now, source, event_key, 'pending', now + timeout_s * 1000)
             if capture is not None:
@@ -158,21 +158,21 @@ class CareStore:
                             WHERE boot_id<>excluded.boot_id OR mono_us<excluded.mono_us""",
                              (boot, monotonic_us, now))
             row = conn.execute("""SELECT * FROM care_events WHERE source IN ('test','fall')
-                   ORDER BY CASE state WHEN 'pending' THEN 0 WHEN 'notified' THEN 1 ELSE 2 END,
-                            CASE WHEN state IN ('pending','notified') THEN created_ms END ASC,
-                            updated_ms DESC, rowid DESC LIMIT 1""").fetchone()
-            return self.present(row, now)
+                   ORDER BY CASE state WHEN 'pending' THEN 0 ELSE 1 END,
+                            CASE WHEN state='pending' THEN created_ms END ASC,
+                            created_ms DESC, rowid DESC LIMIT 1""").fetchone()
+            if row and row['state'] in ('pending', 'cancelled'):
+                return self.present(row, now)
+            return None
 
     def family(self):
         with self.transaction() as (conn, now):
-            # Outstanding alerts precede receipts; older unanswered events remain actionable.
             columns = """SELECT care_events.*, care_clips.status AS clip_status,
                          care_clips.complete AS clip_complete FROM care_events
                          LEFT JOIN care_clips USING(id)"""
-            pending = conn.execute(columns + " WHERE state='notified' ORDER BY created_ms, care_events.rowid")
-            recent = conn.execute(columns + """ WHERE state='acknowledged'
-                                     ORDER BY updated_ms DESC, care_events.rowid DESC LIMIT 10""")
-            return [self.present(row, now) for rows in (pending, recent) for row in rows]
+            rows = conn.execute(columns + """ WHERE state IN ('notified','acknowledged')
+                                     ORDER BY created_ms DESC, care_events.rowid DESC""")
+            return [self.present(row, now) for row in rows]
 
     @staticmethod
     def find_clip(conn, event_id, scope=None):
@@ -208,13 +208,14 @@ class CareStore:
                             WHERE id=?""", (complete, start_us, end_us, digest, event_id))
 
     def action(self, event_id, action):
-        transitions = {'cancel': ('pending', 'cancelled'), 'help': ('pending', 'notified'),
-                       'ack': ('notified', 'acknowledged')}
+        transitions = {'cancel': ('pending', 'cancelled'), 'help': ('pending', 'notified')}
+        if action not in transitions:
+            raise CareError(403, 'This action is not allowed.')
         expected, target = transitions[action]
         # Commit overdue transitions even if this action conflicts with the deadline.
         with self.transaction() as (conn, now):
             row = self.find(conn, event_id)
-            if row['source'] == 'absence' and action != 'ack':
+            if row['source'] == 'absence':
                 raise CareError(403, "This action is not allowed.")
             if row['state'] == expected:
                 conn.execute("UPDATE care_events SET state=?, updated_ms=? WHERE id=?",
