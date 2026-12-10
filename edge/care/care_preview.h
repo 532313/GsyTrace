@@ -13,7 +13,6 @@ enum { CARE_PREVIEW_WIDTH = 320, CARE_PREVIEW_HEIGHT = 180 };
 
 struct care_preview_sender {
     int fd;
-    uint64_t next_us;
 };
 
 struct care_preview_sender care_preview_sender_open(void);

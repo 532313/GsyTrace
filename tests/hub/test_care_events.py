@@ -7,6 +7,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 from gsytrace.care.events import CareError, CareStore
 from gsytrace.care.http import CareAPI
@@ -145,7 +146,6 @@ class HTTPTests(unittest.TestCase):
         self.board = 'board_test_token_0001'
         self.family = 'family_test_token_001'
         self.server = HubServer(('127.0.0.1', 0), QuietHandler)
-        self.server.playback = None
         self.server.care = CareAPI(self.store, self.board, self.family)
         self.worker = threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': .02})
         self.worker.start()
@@ -177,14 +177,14 @@ class HTTPTests(unittest.TestCase):
         path = '/api/care/board'
         boot = '07136f96-5397-40ee-bfac-910f6602ed9c'
         header = {'X-Gsy-Clock': boot + ' 123456'}
+        live = Mock()
+        live.board_status.return_value = {}
+        self.server.care.live = live
         self.assertEqual(self.request(path, self.family, headers=header)[0], 401)
         self.assertEqual(self.request(path, self.board, headers={'X-Gsy-Clock': 'bad'})[0], 400)
+        live.note_clock.assert_not_called()
         self.assertEqual(self.request(path, self.board, headers=header)[0], 200)
-        self.now += 5
-        self.request(path, self.board, headers={'X-Gsy-Clock': boot + ' 1'})
-        with sqlite3.connect(self.store.db) as db:
-            self.assertEqual(db.execute('SELECT boot_id,mono_us,seen_ms FROM care_board_clock').fetchone(),
-                             (boot, 123456, 400000))
+        live.note_clock.assert_called_once_with(boot, 123456)
 
     def test_roles_and_http_flow(self):
         bp, fp = '/api/care/board', '/api/care/family'
@@ -220,6 +220,14 @@ class HTTPTests(unittest.TestCase):
         for value in (event['id'], self.board, self.family):
             self.assertNotIn(value.encode(), html)
         self.assertEqual(self.request('/care', headers={'Host':'example.org'})[0], 403)
+
+    def test_health_and_care_only_routes(self):
+        self.assertEqual(self.request('/healthz'), (200, {'ok': True}))
+        self.assertEqual(self.request('/healthz', headers={'Host': 'example.org'})[0], 403)
+        for path in ('/api/sessions', '/clip'):
+            with self.subTest(path=path):
+                self.assertEqual(self.request(path)[0], 404)
+        self.assertEqual(self.request('/api/selection', data={})[0], 404)
 
     def test_service_ticks_without_a_client_and_routes_are_opt_in(self):
         self.store.create('test', 5)

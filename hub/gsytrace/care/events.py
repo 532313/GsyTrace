@@ -40,9 +40,6 @@ class CareStore:
             else:
                 conn.execute(self.event_schema)
             conn.execute("CREATE INDEX IF NOT EXISTS care_deadlines ON care_events(state, deadline_ms)")
-            conn.execute("""CREATE TABLE IF NOT EXISTS care_board_clock (
-                         device_id TEXT PRIMARY KEY, boot_id TEXT NOT NULL,
-                         mono_us INTEGER NOT NULL, seen_ms INTEGER NOT NULL)""")
             conn.execute("""CREATE TABLE IF NOT EXISTS care_absence_episode (
                          id INTEGER PRIMARY KEY CHECK(id=1), event_id TEXT NOT NULL)""")
             conn.execute("""CREATE TABLE IF NOT EXISTS care_clips (
@@ -148,15 +145,8 @@ class CareStore:
             raise CareError(404, "The alert could not be found.")
         return row
 
-    def board(self, clock_sample=None):
+    def board(self):
         with self.transaction() as (conn, now):
-            if clock_sample:
-                boot, monotonic_us = clock_sample
-                conn.execute("""INSERT INTO care_board_clock VALUES ('rv1106-01', ?, ?, ?)
-                            ON CONFLICT(device_id) DO UPDATE SET boot_id=excluded.boot_id,
-                            mono_us=excluded.mono_us, seen_ms=excluded.seen_ms
-                            WHERE boot_id<>excluded.boot_id OR mono_us<excluded.mono_us""",
-                             (boot, monotonic_us, now))
             row = conn.execute("""SELECT * FROM care_events WHERE source IN ('test','fall')
                    ORDER BY CASE state WHEN 'pending' THEN 0 ELSE 1 END,
                             CASE WHEN state='pending' THEN created_ms END ASC,

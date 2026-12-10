@@ -13,7 +13,6 @@ const { chromium } = require('playwright');
 
 const root = path.resolve(__dirname, '../../..');
 const python = process.env.PYTHON || 'python3';
-const sid = '12345678-1111-4222-8333-123456789abc';
 
 function waitForHub(server) {
   return new Promise((resolve, reject) => {
@@ -103,8 +102,7 @@ async function main() {
   const env = { ...process.env, PYTHONPATH: pythonPath, PYTHONDONTWRITEBYTECODE: '1',
     GSY_CARE_DB: db, GSY_CARE_CONTINUOUS: '0',
     GSY_CARE_BOARD_TOKEN: boardToken, GSY_CARE_FAMILY_TOKEN: familyToken };
-  const server = spawn(python, ['-Bu', '-m', 'gsytrace.playback.server', '--port', '0', '--sid', sid,
-    '--db', path.join(dir, 'media.db'), '--cache', dir, '--audit', path.join(dir, 'audit.json')],
+  const server = spawn(python, ['-Bu', '-m', 'gsytrace.playback.server', '--host', '127.0.0.1', '--port', '0'],
   { cwd: root, env, stdio: ['ignore', 'pipe', 'inherit'] });
   let browser;
   try {

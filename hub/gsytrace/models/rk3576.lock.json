@@ -8,7 +8,6 @@
   "rkllm_sdk_commit": "f7390530443bf84f0394255a449d7cbe81e69d1c",
   "rknn_runtime": "2.3.2 (429f97ae6b)",
   "files": {
-    "vision": ["Qwen3.5-0.8B_vision_rk3576.rknn", "801caa9e7142182efca11635f3a38b40df133750fef5c0e666ecefc92c9e0840"],
     "language": ["Qwen3.5-0.8B_w4a16_g128_rk3576.rkllm", "e3ec6b45e9e888063a6ee56d79ba4474c4416ec8db17f0ca7026a624e1c940d6"],
     "rknn": ["librknnrt.so", "d31fc19c85b85f6091b2bd0f6af9d962d5264a4e410bfb536402ec92bac738e8"],
     "rkllm": ["librkllmrt.so", "f25e9b099db08aaacd0a3ac62b4697d3951d6ae61ae41ea09f6702cfa89eb32c"]

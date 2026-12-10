@@ -1,18 +1,8 @@
 #!/bin/sh
 set -eu
+[ "${1:-}" = playback ] || exit 2
 HERE=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
-STATE=${STATE_DIRECTORY:-/var/lib/gsytrace}
-export PYTHONPATH="$HERE/hub:$HERE/vendor"
+export PYTHONPATH="$HERE/hub"
 export PYTHONDONTWRITEBYTECODE=1
-HOST=${HOST:-192.168.1.62}
 echo "starting $1 $(cat "$HERE/RELEASE") path=$HERE"
-case "$1" in
-    sync) exec /usr/bin/python3 -Bu -m gsytrace.sync.server --host "$HOST" --port "${SYNC_PORT:-18865}" --db "$STATE/hub.db" --cache "$STATE/cache" ;;
-    care-detector)
-        # Continuous JPEGs are analysed by the persistent worker in the playback service.
-        [ "${GSY_CARE_CONTINUOUS:-0}" != 1 ] || exit 0
-        exec /usr/bin/python3 -Bu -m gsytrace.care.detect --live --db "$STATE/hub.db" \
-            --cache "$STATE/cache" --care-db "${GSY_CARE_DB:-$STATE/care.db}" ;;
-    playback) exec /usr/bin/python3 -Bu -m gsytrace.playback.server --host "$HOST" --port "${PLAY_PORT:-18878}" --db "$STATE/hub.db" --cache "$STATE/cache" --audit "$STATE/clip.json" --sid "${PLAY_SESSION:-e548eb03-3b2b-4ff3-8f11-4105cd6c3490}" --start-ms "${PLAY_START_MS:-22000}" --seconds "${PLAY_SECONDS:-8}" ;;
-    *) exit 2 ;;
-esac
+exec /usr/bin/python3 -Bu -m gsytrace.playback.server --host "${HOST:-0.0.0.0}" --port "${PLAY_PORT:-18878}"

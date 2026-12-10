@@ -6,7 +6,7 @@
 #include <signal.h>
 
 #define CARE_JPEG_LIMIT (256U * 1024U)
-enum { CARE_WIDTH = 640, CARE_HEIGHT = 360, CARE_STREAM_FPS = 15, CARE_RECORD_FPS = 8 };
+enum { CARE_WIDTH = 640, CARE_HEIGHT = 360, CARE_FPS = 8 };
 struct care_record;
 extern volatile sig_atomic_t care_stop;
 

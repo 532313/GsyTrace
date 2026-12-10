@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -B
-"""Install the local care text worker using the locked RK3576 caption assets."""
+"""Install the local care text worker using the locked RK3576 language model."""
 import argparse
 import errno
 import fcntl
@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 RELEASE = HERE if (HERE / 'hub').is_dir() else HERE.parents[1]
 sys.path.insert(0, str(RELEASE / 'hub'))
 
-from gsytrace.models.caption import DEFAULT_ASSETS, LOCK, attest_runtime, require_root_owned, sha256
+from gsytrace.models.asset_lock import DEFAULT_ASSETS, LOCK, attest_runtime, require_root_owned, sha256
 
 BASE = DEFAULT_ASSETS.parent
 STORE = BASE / 'care-qwen-runtimes'

@@ -1,9 +1,6 @@
 #!/bin/sh
-# Older releases have no continuous camera. Leave their startup policy alone.
 app=/opt/gsytrace/current
 [ -x "$app/bin/care-watch" ] && [ -r /etc/gsytrace/care-board.env ] || exit 0
-. /etc/gsytrace/care-board.env
-[ "${GSY_CARE_CONTINUOUS:-0}" = 1 ] || exit 0
 case "${1:-}" in
     start|stop) exec "$app/rv-app" "$1" ;;
 esac

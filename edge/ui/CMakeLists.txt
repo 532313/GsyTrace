@@ -44,12 +44,12 @@ add_executable(gsy-panel
   care_panel.c
   care_client.c
   preview_receiver.c
-  recorder_client.c
 )
 target_include_directories(gsy-panel PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../care")
 target_link_libraries(gsy-panel PRIVATE
   gsy-screen-platform
-  gsy-recorder-control
+  rv1106-sysroot
   Threads::Threads
   "${staging}/usr/lib/libcurl.so"
+  "${staging}/usr/lib/libjson-c.so"
 )

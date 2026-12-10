@@ -14,7 +14,6 @@ export SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
 export LC_ALL=C TZ=UTC
 sdk=${GSY_SDK_ROOT:-/home/guan/luckfox-pico}
 lv=${GSY_LVGL_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/gsytrace/lvgl}
-staging="$sdk/sysdrv/source/buildroot/buildroot-2023.02.6/output/staging"
 tc="$sdk/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf/bin/arm-rockchip830-linux-uclibcgnueabihf"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -25,17 +24,13 @@ trap 'rm -rf "$work"' EXIT
     "$tc-gcc" --version | head -1
     cmake --version | head -1
     sha256sum "$tc-gcc" "$tc-g++" "$tc-strip" "$sdk"/output/out/media_out/lib/{librockit,librockchip_mpp,librkaiq}.so
-    grep '^#define BOOST_VERSION ' "$staging/usr/include/boost/version.hpp"
-    sha256sum "$staging/usr/include/boost/asio.hpp" "$staging/usr/include/websocketpp/client.hpp"
 } | tee "$out/build-inputs.log"
 opts=(-DCMAKE_TOOLCHAIN_FILE="$src/cmake/rv1106-toolchain.cmake" -DCMAKE_C_COMPILER="$tc-gcc" -DCMAKE_CXX_COMPILER="$tc-g++" -DCMAKE_ASM_COMPILER="$tc-gcc" -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$work/bin" -DGSY_SDK_ROOT="$sdk" -DGSY_LVGL_ROOT="$lv")
 maps="-ffile-prefix-map=$src=/src -ffile-prefix-map=$work=/build"
 opts+=("-DCMAKE_C_FLAGS=$maps" "-DCMAKE_CXX_FLAGS=$maps")
-programs=(gsy-recorder gsy-recorder-ctl gsy-panel care-stream gsy-sync gsy-originals gsy-catalog gsy-player)
-cmake -S . -B "$work/edge" "${opts[@]}" -DGSY_RELEASE_ID="$version+$id"
+programs=(gsy-panel care-stream)
+cmake -S . -B "$work/edge" "${opts[@]}"
 cmake --build "$work/edge" -j"${JOBS:-6}" --target "${programs[@]}"
-wheel=deploy/rk3576/vendor/websockets-13.1-py3-none-any.whl
-echo "a9a396a6ad26130cdae92ae10c36af09d9bfe6cafe69670fd3b6da9b07b4044f  $wheel" | sha256sum -c -
 for role in rv1106 rk3576; do
     dir="$work/$role/$version"
     mkdir -p "$dir"
@@ -60,10 +55,9 @@ for role in rv1106 rk3576; do
         cp edge/ui/font-LICENSE "$dir/"
     else
         git archive "$id" hub | tar -x -C "$dir"
-        python3 -m zipfile -e "$wheel" "$dir/vendor"
         PYTHONPYCACHEPREFIX="$work/pycache" python3 -m compileall -q "$dir"
-        install -m755 deploy/rk3576/{hub-start,session-tools,install-caption-runtime,install-asr-runtime,install-care-pose,install-care-qwen} "$dir/"
-        cp deploy/rk3576/{gsytrace@.service,gsytrace-playback-caption.conf,gsytrace-care-detector.conf,hub-check.py} "$dir/"
+        install -m755 deploy/rk3576/{hub-start,install-care-pose,install-care-qwen} "$dir/"
+        cp deploy/rk3576/{gsytrace@.service,gsytrace-playback.conf,hub-check.py} "$dir/"
     fi
     (cd "$dir"; find . -type f ! -name FILES.sha256 -print0 | sort -z | xargs -0 sha256sum >FILES.sha256)
     tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' -C "$work/$role" -cf - "$version" | gzip -n >"$out/gsytrace-$role-$version.tar.gz"

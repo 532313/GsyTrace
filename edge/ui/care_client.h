@@ -25,7 +25,7 @@ struct care_status {
     bool fall;
 };
 
-/* Returns 0 when unconfigured, 1 when enabled and -1 for a configuration error. */
+/* Returns 0 on success, or -1 if the service could not start. */
 int care_client_start(void);
 void care_client_stop(void);
 void care_client_get(struct care_status *out);

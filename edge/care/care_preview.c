@@ -19,12 +19,8 @@ struct care_preview_sender care_preview_sender_open(void)
 void care_preview_send(struct care_preview_sender *sender, const unsigned char *jpeg,
                        size_t bytes, uint64_t pts_us)
 {
-    if (sender->fd < 0 || pts_us < sender->next_us || bytes > CARE_JPEG_LIMIT)
+    if (sender->fd < 0 || bytes > CARE_JPEG_LIMIT)
         return;
-    const uint64_t interval = 1000000 / 6;
-    if (!sender->next_us)
-        sender->next_us = pts_us;
-    sender->next_us += ((pts_us - sender->next_us) / interval + 1) * interval;
 
     struct sockaddr_un address = {.sun_family = AF_UNIX, .sun_path = CARE_PREVIEW_SOCKET};
     struct iovec fields[] = {{.iov_base = &pts_us, .iov_len = sizeof(pts_us)},

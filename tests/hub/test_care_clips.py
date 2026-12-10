@@ -32,7 +32,6 @@ class CareClipTests(unittest.TestCase):
         self.server = HubServer(('127.0.0.1', 0), QuietHandler)
         self.server.care = CareAPI(self.store, self.board, self.family)
         self.server.care.clips = CareClips(self.store, self.root / 'clips')
-        self.server.playback = None
         thread = threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': .02})
         thread.start()
         self.addCleanup(self.server.server_close)

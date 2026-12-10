@@ -1,4 +1,4 @@
-"""Optional care routes on the existing LAN playback service."""
+"""Care routes shared by the camera board and family browser."""
 import hmac
 import json
 import os
@@ -53,13 +53,11 @@ class CareAPI:
     @classmethod
     def from_environment(cls):
         db = os.environ.get('GSY_CARE_DB')
-        if not db:
-            return None
-        if not Path(db).is_absolute():
+        if not db or not Path(db).is_absolute():
             raise ValueError("GSY_CARE_DB must be an absolute path")
         api = cls(CareStore(db), os.environ.get('GSY_CARE_BOARD_TOKEN', ''),
                   os.environ.get('GSY_CARE_FAMILY_TOKEN', ''))
-        if os.environ.get('GSY_CARE_CONTINUOUS') == '1':
+        if os.environ.get('GSY_CARE_CONTINUOUS') != '0':
             from gsytrace.care.clips import CareClips
             from gsytrace.care.stream import ContinuousCare
             api.clips = CareClips(api.store, Path(db).parent / 'care-clips')
@@ -214,7 +212,7 @@ class CareAPI:
                         if str(UUID(boot)) != boot or not re.fullmatch(r'[0-9]{1,18}', mono):
                             raise CareError(400, 'Invalid clock data.')
                         sample = (boot, int(mono))
-                    result = {'event': self.store.board(sample)}
+                    result = {'event': self.store.board()}
                     if self.live is not None:
                         if sample:
                             self.live.note_clock(*sample)

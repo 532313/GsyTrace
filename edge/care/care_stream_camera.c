@@ -14,7 +14,7 @@
 
 int care_camera(struct care_record *record)
 {
-    enum { WIDTH = CARE_WIDTH, HEIGHT = CARE_HEIGHT, CAMERA_FPS = 25, STREAM_FPS = CARE_STREAM_FPS };
+    enum { WIDTH = CARE_WIDTH, HEIGHT = CARE_HEIGHT, CAMERA_FPS = 25 };
     struct video_input *input = video_input_open(WIDTH, HEIGHT);
     if (!input)
         return 1;
@@ -32,7 +32,8 @@ int care_camera(struct care_record *record)
     encoder.stRcAttr.enRcMode = VENC_RC_MODE_MJPEGFIXQP;
     encoder.stRcAttr.stMjpegFixQp = (VENC_MJPEG_FIXQP_S){
         .u32SrcFrameRateNum = CAMERA_FPS, .u32SrcFrameRateDen = 1,
-        .fr32DstFrameRateNum = STREAM_FPS, .fr32DstFrameRateDen = 1, .u32Qfactor = 78};
+        /* The shared software sampler handles frame selection for all consumers. */
+        .fr32DstFrameRateNum = CAMERA_FPS, .fr32DstFrameRateDen = 1, .u32Qfactor = 78};
     CHECK(RK_MPI_VENC_CreateChn(0, &encoder));
     encoded = true;
     VENC_RECV_PIC_PARAM_S receive = {.s32RecvPicNum = -1};
@@ -42,7 +43,8 @@ int care_camera(struct care_record *record)
     bound = true;
 
     uint64_t last_delivery = care_now_us(), native_origin = 0, mono_origin = 0;
-    uint64_t next_slot = 0, next_record_slot = 0;
+    const uint64_t interval = 1000000 / CARE_FPS;
+    uint64_t next_slot = 0;
     while (!care_stop) {
         VENC_PACK_S pack = {0};
         VENC_STREAM_S frame = {.pstPack = &pack, .u32PackCount = 1};
@@ -71,18 +73,13 @@ int care_camera(struct care_record *record)
             queued = -1;
         } else if (pts >= next_slot) {
             queued = care_queue_jpeg(jpeg, pack.u32Len, pts);
-            if (queued == 0 && pts >= next_record_slot) {
+            if (queued == 0) {
                 care_record_frame(record, jpeg, pack.u32Len, pts);
                 care_preview_send(&preview, jpeg, pack.u32Len, pts);
-                if (!next_record_slot)
-                    next_record_slot = pts;
-                const uint64_t interval = 1000000 / CARE_RECORD_FPS;
-                next_record_slot += ((pts - next_record_slot) / interval + 1) * interval;
             }
             if (!next_slot)
                 next_slot = pts;
-            /* Keep the sampling grid when the encoder supplies extra frames. */
-            const uint64_t interval = 1000000 / STREAM_FPS;
+            /* Skip expired slots without shifting the grid or duplicating frames. */
             next_slot += ((pts - next_slot) / interval + 1) * interval;
         }
         CHECK(RK_MPI_VENC_ReleaseStream(0, &frame));

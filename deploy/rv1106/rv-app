@@ -5,21 +5,16 @@ RUN=/tmp/gsytrace-release
 mkdir -p "$RUN"
 exec 9>"$RUN/control.lock"
 flock -x 9
-HOST=192.168.1.62
-SYNC_PORT=18865
-PLAY_PORT=18878
-DATA=/mnt/sdcard/gsytrace-m2
-DEVICE=rv1106-01
-if [ -f /etc/gsytrace/edge.conf ]; then . /etc/gsytrace/edge.conf; fi
+
 if [ -r /etc/gsytrace/care-board.env ]; then
     . /etc/gsytrace/care-board.env
-    export GSY_CARE_HUB_URL GSY_CARE_BOARD_TOKEN_FILE GSY_CARE_CONTINUOUS
+    export GSY_CARE_HUB_URL GSY_CARE_BOARD_TOKEN_FILE
 fi
 export GSY_CARE_ALERT_WAV="$HERE/assets/fall-alert.wav"
 if [ -r /oem/usr/lib/librockit.so ]; then
     export LD_LIBRARY_PATH="/oem/usr/lib:/oem/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
-continuous() { [ "${GSY_CARE_CONTINUOUS:-0}" = 1 ]; }
+
 owned() {
     [ -s "$RUN/$1.pid" ] || return 1
     pid=$(cat "$RUN/$1.pid")
@@ -32,14 +27,14 @@ owned() {
     fi
 }
 spawn() {
-    name=$1; shift
+    name=$1
     if owned "$name"; then return; fi
     if pidof "$name" >/dev/null 2>&1; then
         # BusyBox can still list an exiting process after /proc/PID/exe is gone.
         sleep 1
         if pidof "$name" >/dev/null 2>&1; then echo "$name already running outside this release" >&2; return 1; fi
     fi
-    nohup "$HERE/bin/$name" "$@" 8>&- 9>&- </dev/null >"$RUN/$name.log" 2>&1 &
+    nohup "$HERE/bin/$name" 8>&- 9>&- </dev/null >"$RUN/$name.log" 2>&1 &
     echo "$!" >"$RUN/$name.pid"
     sleep 1
     owned "$name" || { cat "$RUN/$name.log" >&2; return 1; }
@@ -57,67 +52,37 @@ halt() {
 }
 status() {
     cat "$HERE/RELEASE"
-    if continuous; then
-        owned care-watch || { echo "continuous supervisor offline" >&2; return 1; }
-        if [ -e /etc/gsytrace/care-paused ]; then echo "camera=paused"
-        elif [ -s "$RUN/care-camera.pid" ] &&
-             [ "$(readlink "/proc/$(cat "$RUN/care-camera.pid")/exe")" = "$HERE/bin/care-stream" ]; then
-            echo "camera=running"
-        else echo "camera=starting"; fi
-        owned gsy-panel && { echo "screen=care pid=$pid"; return 0; }
-        echo "care screen offline" >&2; return 1
+    owned care-watch || { echo "continuous supervisor offline" >&2; return 1; }
+    if [ -e /etc/gsytrace/care-paused ]; then
+        echo "camera=paused"
+    elif [ -s "$RUN/care-camera.pid" ] &&
+         [ "$(readlink "/proc/$(cat "$RUN/care-camera.pid")/exe" 2>/dev/null)" = "$HERE/bin/care-stream" ]; then
+        echo "camera=running"
+    else
+        echo "camera=starting"
     fi
-    for n in gsy-recorder gsy-sync gsy-originals; do
-        owned "$n" || { echo "$n missing" >&2; return 1; }
-        echo "$n $pid $(readlink "/proc/$pid/exe")"
-    done
-    if owned gsy-panel; then echo "screen=record pid=$pid"; elif owned gsy-player; then echo "screen=play pid=$pid"; fi
-    "$HERE/bin/gsy-recorder-ctl" status
+    owned gsy-panel && { echo "screen=care pid=$pid"; return 0; }
+    echo "care screen offline" >&2
+    return 1
 }
-idle() {
-    if owned gsy-recorder; then
-        reply=$("$HERE/bin/gsy-recorder-ctl" status)
-        if ! echo "$reply" | grep -Eq '"state"[[:space:]]*:[[:space:]]*"IDLE"'; then
-            echo "finish the current recording first: $reply" >&2
-            return 1
-        fi
-    fi
-}
-screen() {
-    if owned "$1"; then return; fi
-    if fuser /dev/fb0 >/dev/null 2>&1; then echo "framebuffer busy" >&2; return 1; fi
-    spawn "$@"
-}
+
 case "${1:-}" in
     start)
-        if continuous; then
-            if pidof gsy-recorder m2-recorder >/dev/null; then
-                sleep 1
-                if pidof gsy-recorder m2-recorder >/dev/null; then echo "recording service already active" >&2; exit 1; fi
-            fi
-            # Start the resident's confirmation screen before opening the camera.
-            screen gsy-panel
-            spawn care-watch
-            status
-            exit
+        [ -n "${GSY_CARE_HUB_URL:-}" ] && [ -n "${GSY_CARE_BOARD_TOKEN_FILE:-}" ] &&
+            [ -r "$GSY_CARE_BOARD_TOKEN_FILE" ] || { echo "missing care Hub address or board token" >&2; exit 1; }
+        # Bring up the resident's confirmation screen before opening the camera.
+        if ! owned gsy-panel; then
+            if fuser /dev/fb0 >/dev/null 2>&1; then echo "framebuffer busy" >&2; exit 1; fi
+            spawn gsy-panel
         fi
-        grep -q ' /mnt/sdcard ' /proc/mounts || { echo "SD not mounted"; exit 1; }
-        mkdir -p "$DATA"
-        spawn gsy-recorder serve
-        spawn gsy-sync --watch "ws://$HOST:$SYNC_PORT/sync" "$DEVICE" "$DATA"
-        spawn gsy-originals "ws://$HOST:$SYNC_PORT/originals" "$DEVICE" "$DATA"
-        if ! owned gsy-player; then screen gsy-panel; fi
+        spawn care-watch
         status ;;
-    stop) idle; halt care-watch; halt gsy-panel; halt gsy-player; halt gsy-sync; halt gsy-originals; halt gsy-recorder ;;
+    stop) halt care-watch; halt gsy-panel ;;
     pause)
-        continuous || exit 2
         touch /etc/gsytrace/care-paused
         for n in $(seq 1 8); do [ -e "$RUN/care-camera.pid" ] || exit 0; sleep 1; done
         echo "camera is still shutting down" >&2; exit 1 ;;
-    resume) continuous || exit 2; rm -f /etc/gsytrace/care-paused ;;
-    play) if continuous; then echo "care screen is active" >&2; exit 1; fi
-        idle; halt gsy-panel; screen gsy-player "$HOST" "$PLAY_PORT" ;;
-    screen) halt gsy-player; screen gsy-panel ;;
+    resume) rm -f /etc/gsytrace/care-paused ;;
     status) status ;;
-    *) echo "usage: rv-app start|stop|status|pause|resume|play|screen" >&2; exit 2 ;;
+    *) echo "usage: rv-app start|stop|status|pause|resume" >&2; exit 2 ;;
 esac

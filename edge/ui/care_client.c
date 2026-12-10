@@ -129,7 +129,7 @@ static bool exchange(const char *action, struct care_status *next)
         curl_easy_setopt(client, CURLOPT_POSTFIELDS, action);
     else
         curl_easy_setopt(client, CURLOPT_HTTPGET, 1L);
-    /* The recorder timestamps frames with CLOCK_MONOTONIC on this boot. */
+    /* The camera timestamps frames with CLOCK_MONOTONIC on this boot. */
     struct timespec stamp = {0};
     char value[96];
     struct curl_slist anchor = {.data = value, .next = headers};
@@ -249,8 +249,6 @@ int care_client_start(void)
 {
     const char *base = getenv("GSY_CARE_HUB_URL");
     const char *file = getenv("GSY_CARE_BOARD_TOKEN_FILE");
-    if ((!base || !*base) && (!file || !*file))
-        return 0;
     if (!base || !*base || !file || !*file)
         return -1;
     if (configure(base, file) < 0 || pthread_create(&worker, NULL, run, NULL) != 0) {
@@ -261,7 +259,7 @@ int care_client_start(void)
         return -1;
     }
     started = true;
-    return 1;
+    return 0;
 }
 
 void care_client_get(struct care_status *out)

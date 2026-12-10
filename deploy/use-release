@@ -21,45 +21,70 @@ point() {
     ln -s "$1" "$base/.next.$$"
     mv -fT "$base/.next.$$" "$base/current"
 }
-units="gsytrace@sync.service gsytrace@playback.service"
-caption_dropin=/etc/systemd/system/gsytrace@playback.service.d/40-caption.conf
-configure_caption() {
-    if [ -f "$1/gsytrace-playback-caption.conf" ]; then
-        install -D -m 644 "$1/gsytrace-playback-caption.conf" "$caption_dropin"
-    else
-        rm -f "$caption_dropin"
-    fi || return 1
-    if [ -f "$1/gsytrace-care-detector.conf" ]; then
-        install -D -m 644 "$1/gsytrace-care-detector.conf" /etc/systemd/system/gsytrace@care-detector.service.d/40-course.conf
-    fi
+playback=gsytrace@playback.service
+playback_dropin=/etc/systemd/system/gsytrace@playback.service.d/40-caption.conf
+legacy_dropin=/etc/systemd/system/gsytrace@care-detector.service.d/40-course.conf
+legacy_units="gsytrace@sync.service gsytrace@care-detector.service"
+legacy_release() { [ -n "$1" ] && [ -f "$1/gsytrace-playback-caption.conf" ]; }
+legacy_enabled=
+if [ "$role" = rk3576 ] && legacy_release "$old"; then
+    for service in $legacy_units; do
+        if systemctl is-enabled --quiet "$service"; then
+            legacy_enabled="$legacy_enabled $service"
+        fi
+    done
+fi
+retire_legacy() {
+    [ -z "$legacy_enabled" ] || systemctl disable $legacy_enabled
 }
 up() {
     if [ "$role" = rv1106 ]; then
-        if [ -x "$1/S98gsycare" ]; then
-            install -m 755 "$1/S98gsycare" /etc/init.d/S98gsycare || return 1
-        fi
-        "$1/rv-app" start
+        install -m 755 "$1/S98gsycare" /etc/init.d/S98gsycare && "$1/rv-app" start
         return
     fi
-    install -m 644 "$1/gsytrace@.service" /etc/systemd/system/gsytrace@.service &&
-        configure_caption "$1" &&
-        systemctl daemon-reload && systemctl start $units &&
-        systemctl is-active --quiet gsytrace@sync.service &&
-        systemctl is-active --quiet gsytrace@playback.service &&
+    install -m 644 "$1/gsytrace@.service" /etc/systemd/system/gsytrace@.service || return 1
+    if legacy_release "$1"; then
+        # Restore the previous package's own configuration if the upgrade fails.
+        install -D -m 644 "$1/gsytrace-playback-caption.conf" "$playback_dropin" &&
+            install -D -m 644 "$1/gsytrace-care-detector.conf" "$legacy_dropin" &&
+            systemctl daemon-reload &&
+            systemctl start gsytrace@sync.service "$playback"
+        return
+    fi
+    # Reuse the previously managed drop-in slot so its old directives cannot leak in.
+    install -D -m 644 "$1/gsytrace-playback.conf" "$playback_dropin" &&
+        systemctl daemon-reload &&
+        systemctl start "$playback" &&
+        systemctl is-active --quiet "$playback" &&
         (set -a; if [ -f /etc/gsytrace/hub.conf ]; then . /etc/gsytrace/hub.conf; fi; /usr/bin/python3 -B "$1/hub-check.py")
 }
 down() {
-    if [ "$role" = rv1106 ]; then "$1/rv-app" stop; else systemctl stop $units; fi
+    if [ "$role" = rv1106 ]; then
+        "$1/rv-app" stop
+    elif legacy_release "$1"; then
+        # shellcheck disable=SC2086
+        systemctl stop "$playback" $legacy_units
+    else
+        systemctl stop "$playback"
+    fi
 }
 trap 'rm -f "$base/.next.$$"' EXIT
 if [ "$old" = "$target" ]; then up "$target"; exit; fi
 if [ -n "$old" ]; then down "$old"; fi
 point "$target"
-if up "$target"; then
+if up "$target" && retire_legacy; then
     echo "ACTIVE $(cat "$target/RELEASE") previous=${old:-none}"
 else
     echo "startup failed; restoring previous release" >&2
     down "$target" || exit 1
-    if [ -n "$old" ]; then point "$old"; up "$old"; else unlink "$base/current"; fi
+    if [ -n "$old" ]; then
+        point "$old"
+        up "$old"
+        if [ -n "$legacy_enabled" ]; then
+            systemctl enable $legacy_enabled
+        fi
+    else
+        unlink "$base/current"
+    fi
     exit 1
 fi

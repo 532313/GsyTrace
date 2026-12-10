@@ -7,7 +7,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from gsytrace.models.caption import LOCK
+from gsytrace.models.asset_lock import LOCK
 
 
 class QwenPipe:
