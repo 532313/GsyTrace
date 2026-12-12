@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 from gsytrace.care.events import CareStore
-from gsytrace.care.stream import pose_paths
+from gsytrace.care.pose import pose_paths
 
 
 def poses(cfg, path):

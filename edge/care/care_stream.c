@@ -71,9 +71,10 @@ static size_t discard(char *data, size_t size, size_t count, void *arg)
     return size * count;
 }
 
-static void *upload(void *unused)
+static void *upload(void *arg)
 {
-    (void)unused;
+    const bool replaying = *(const bool *)arg;
+    uint64_t last_clock = 0;
     for (;;) {
         pthread_mutex_lock(&lock);
         while (!pending.data && !finished)
@@ -95,7 +96,15 @@ static void *upload(void *unused)
         /* libcurl borrows this list until the synchronous transfer returns. */
         struct curl_slist seq_header = {.data = sequence, .next = common};
         struct curl_slist time_header = {.data = timestamp, .next = &seq_header};
-        curl_easy_setopt(client, CURLOPT_HTTPHEADER, &time_header);
+        /* Send time is independent of capture PTS and of the panel's poll loop.
+         * Older Hubs ignore the extra header. A replay cannot anchor the camera. */
+        char clock_value[96];
+        struct curl_slist clock_header = {.data = clock_value, .next = &time_header};
+        uint64_t now = care_now_us();
+        bool sync = !replaying && (!last_clock || now - last_clock >= 5000000);
+        if (sync)
+            snprintf(clock_value, sizeof(clock_value), "X-Gsy-Clock: %s %" PRIu64, boot_id, now);
+        curl_easy_setopt(client, CURLOPT_HTTPHEADER, sync ? &clock_header : &time_header);
         curl_easy_setopt(client, CURLOPT_POSTFIELDSIZE, (long)size);
         curl_easy_setopt(client, CURLOPT_POSTFIELDS, data);
         CURLcode rc = curl_easy_perform(client);
@@ -108,10 +117,14 @@ static void *upload(void *unused)
             if (!accepted || errors || (accepted+1)%80 == 0)
                 fprintf(stderr, "STREAM_ACK seq=%llu pts_us=%" PRIu64 " ack_us=%" PRIu64 " bytes=%zu\n",
                         seq, pts, care_now_us(), size);
+            if (sync)
+                last_clock = now;
             ++accepted;
             errors = 0;
-        } else if (++errors == 1 || errors % 40 == 0) {
-            fprintf(stderr, "STREAM_OFFLINE seq=%llu curl=%d http=%ld\n", seq, (int)rc, status);
+        } else {
+            last_clock = 0;
+            if (++errors == 1 || errors % 40 == 0)
+                fprintf(stderr, "STREAM_OFFLINE seq=%llu curl=%d http=%ld\n", seq, (int)rc, status);
         }
     }
     return NULL;
@@ -260,7 +273,7 @@ int main(int argc, char **argv)
         goto done;
     }
     pthread_t sender;
-    if (pthread_create(&sender, NULL, upload, NULL) != 0)
+    if (pthread_create(&sender, NULL, upload, &test) != 0)
         goto done;
     uint64_t origin = care_now_us();
     fprintf(stderr, "STREAM_START source=%s stream=%s origin_us=%" PRIu64 "\n", source, stream_id, origin);

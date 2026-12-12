@@ -7,6 +7,7 @@ import sqlite3
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from gsytrace.care.events import database_busy
 from gsytrace.care.http import CareAPI
 
 
@@ -20,9 +21,11 @@ class HubServer(ThreadingHTTPServer):
         if self.care is not None and now >= self.next_care_tick:
             self.next_care_tick = now + 1
             try:
-                self.care.store.expire()
+                # Never wait for a writer on the accept loop. Retry on the next tick.
+                self.care.store.expire(timeout=0)
             except sqlite3.Error as error:
-                print("CARE_TIMER_ERROR", str(error), flush=True)
+                if not database_busy(error):
+                    print("CARE_TIMER_ERROR", str(error), flush=True)
 
 
 def single_byte_range(header, size):

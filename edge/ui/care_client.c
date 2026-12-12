@@ -176,15 +176,15 @@ static void *run(void *unused)
             if (queued && (next.state != CARE_PENDING || strcmp(action_id, next.id) != 0))
                 queued = false;
             next.online = true;
-            next.sending = queued;
             latest = next;
         } else {
-            queued = false;
             latest.online = false;
             latest.monitor_online = false;
             latest.monitor_status = CARE_MONITOR_NONE;
-            latest.sending = false;
         }
+        /* A click accepted during a failed GET still awaits its first POST.
+         * An attempted POST already consumed its own queue entry above. */
+        latest.sending = queued;
 
         /* A lost POST reply may still have committed. Re-read before displaying a result. */
         if (sending && !ok)

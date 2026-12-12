@@ -1,31 +1,16 @@
-"""Run one local pose worker, dropping superseded JPEGs before inference."""
+"""Coordinate frame admission, single-owner pose tracking and two alert paths."""
 import json
 import os
-import socket
-import sqlite3
-import struct
-import subprocess
 import threading
 import time
-from collections import deque
-from dataclasses import dataclass
 from pathlib import Path
 
+from gsytrace.care.alerts import FallWriter
 from gsytrace.care.events import CareError
+from gsytrace.care.frames import FrameInbox, HEARTBEAT_TIMEOUT_S
 from gsytrace.care.monitor import CareMonitor
+from gsytrace.care.pose import PosePipe, pose_paths
 from gsytrace.care.presence import Evidence
-
-MAX_JPEG = 512 * 1024
-MAX_AGE_MS = 1500
-HEARTBEAT_TIMEOUT_S = 15
-CLOCK_WINDOW_S = 60
-MAX_CANDIDATE_AGE_S = 8
-POSE_RUNTIME = Path('/opt/gsytrace/edgefall-pose-runtime')
-
-
-def pose_paths():
-    return (os.environ.get('GSY_EDGEFALL_POSE', str(POSE_RUNTIME / 'gsy-pose')),
-            os.environ.get('GSY_EDGEFALL_MODEL', str(POSE_RUNTIME / 'model.rknn')))
 
 
 def presence_evidence(result):
@@ -55,71 +40,25 @@ def elapsed_time():
     return time.monotonic()
 
 
-class PosePipe:
-    def __init__(self, executable, model):
-        self.command = [executable, '--model', model, '--jpeg-stream']
-        self.proc = self.sock = self.reader = None
-
-    def __call__(self, jpeg):
-        if self.proc is None:
-            parent, child = socket.socketpair()
-            self.sock = parent
-            self.sock.settimeout(3)
-            with child:
-                self.proc = subprocess.Popen(self.command, stdin=child, stdout=child)
-            self.reader = parent.makefile('rb')
-        self.sock.sendall(struct.pack('!I', len(jpeg)) + jpeg)
-        line = self.reader.readline(256 * 1024)
-        if not line.endswith(b'\n'):
-            raise ValueError('incomplete pose result')
-        return json.loads(line)
-
-    def close(self):
-        if self.reader:
-            self.reader.close()
-        if self.sock:
-            self.sock.close()
-        if self.proc:
-            self.proc.kill()
-            self.proc.wait()
-        self.proc = self.sock = self.reader = None
-
-
-@dataclass
-class Frame:
-    boot: str
-    stream: str
-    us: int
-    jpeg: bytes
-    source: str
-    captured_ms: int
-    received_ms: int
-    received_at: float
-
-
 class ContinuousCare:
     def __init__(self, store, infer, timeout=20, *, monotonic=elapsed_time, generate=None,
                  presence=None, detector_factory=None):
-        self.store, self.infer, self.timeout = store, infer, timeout
+        self.store, self.infer = store, infer
         if detector_factory is None:
             from gsytrace.care.edgefall_detector import EdgeFallDetector
             detector_factory = EdgeFallDetector
         detector = detector_factory()
         self.monotonic = monotonic
         self.condition = threading.Condition()
-        self.anchor = self.stream = self.latest = None
-        self.retired = deque(maxlen=16)
-        self.retired_boots = deque(maxlen=8)
-        self.clock_samples = deque(maxlen=16)
-        self.last_us = 0
+        self.inbox = FrameInbox()
         self.last_ok = self.observed_status = None
         self.closed = False
-        self.stats = dict(accepted=0, processed=0, dropped=0, failures=0,
-                          rejected_anchor=0, rejected_future=0, rejected_stale=0, rejected_order=0,
-                          last_frame_us=None, last_stream_id=None, last_source=None, last_captured_ms=None, last_received_ms=None, last_inferred_ms=None,
-                          fall_candidates=0, last_fall_candidate=None, last_event=None)
+        self.stats = dict(processed=0, failures=0, last_frame_us=None, last_stream_id=None,
+                          last_source=None, last_captured_ms=None, last_received_ms=None,
+                          last_inferred_ms=None, fall_candidates=0, last_fall_candidate=None)
         self.monitor = (CareMonitor(store, generate, presence=presence, clock=monotonic)
                         if generate is not None else None)
+        self.writer = FallWriter(store, timeout, monotonic)
         self.thread = threading.Thread(target=self.run, args=(detector,), name='care-pose', daemon=True)
         self.thread.start()
 
@@ -134,56 +73,23 @@ class ContinuousCare:
             raise ValueError('install the EdgeFallKit RK3576 pose runtime before enabling continuous care')
         return cls(store, PosePipe(executable, model), generate=generate)
 
+    def _reset_observation(self):
+        self.last_ok = self.observed_status = None
+        if self.monitor is not None:
+            self.monitor.reset()
+
     def note_clock(self, boot, us):
         with self.condition:
-            if boot in self.retired_boots:
-                return
-            now = self.monotonic()
-            if self.anchor is not None:
-                old_boot, old_us, seen = self.anchor
-                if old_boot == boot and us <= old_us:
-                    return
-                if old_boot != boot or now - seen > HEARTBEAT_TIMEOUT_S:
-                    self.clock_samples.clear()
-                    self.observed_status = None
-                    if self.monitor is not None:
-                        self.monitor.reset()
-                if old_boot != boot:
-                    self.retired_boots.append(old_boot)
-                    self.stream = self.latest = self.last_ok = None
-                    self.retired.clear()
-                    self.last_us = 0
-            self.anchor = (boot, us, now)
-            # Arrival minus sender time contains both clock offset and one-way
-            # network delay. A delayed GET must not move newer captures forward.
-            self.clock_samples.append((now, round(now * 1_000_000) - us))
+            if self.inbox.note_clock(boot, us, self.monotonic()):
+                self._reset_observation()
 
-    def offer(self, boot, stream, us, jpeg, source=None):
+    def offer(self, boot, stream, us, jpeg, source=None, *, clock=None):
         with self.condition:
-            now = self.monotonic()
-            if self.anchor is None or boot != self.anchor[0] or now - self.anchor[2] > HEARTBEAT_TIMEOUT_S:
-                self.stats['rejected_anchor'] += 1
-                raise CareError(409, 'Waiting for the camera board clock to sync.')
-            # A finite window lets the two oscillators drift independently.
-            offset = min(offset for seen, offset in self.clock_samples if now - seen <= CLOCK_WINDOW_S)
-            age_ms = (round(now * 1_000_000) - us - offset) / 1000
-            if age_ms < -250 or age_ms > MAX_AGE_MS:
-                self.stats['rejected_future' if age_ms < -250 else 'rejected_stale'] += 1
-                raise CareError(409, 'The frame timestamp is out of range.')
-            if us // 1000 <= self.last_us // 1000 or stream in self.retired:
-                self.stats['rejected_order'] += 1
-                raise CareError(409, 'The frame is stale or duplicated.')
-            if self.stream is not None and self.stream != stream:
-                self.retired.append(self.stream)
-                self.last_ok = self.observed_status = None
-                if self.monitor is not None:
-                    self.monitor.reset()
-            self.last_us, self.stream = us, stream
-            if self.latest is not None:
-                self.stats['dropped'] += 1
-            received = int(self.store.clock() * 1000)
-            self.latest = Frame(boot, stream, us, jpeg, source, received - round(age_ms), received, now)
-            self.stats['accepted'] += 1
+            if self.closed:
+                raise CareError(503, 'The camera service is stopping.')
+            if self.inbox.offer(boot, stream, us, jpeg, source, self.monotonic(),
+                                int(self.store.clock() * 1000), clock):
+                self._reset_observation()
             self.condition.notify()
 
     def online(self):
@@ -199,93 +105,83 @@ class ContinuousCare:
 
     def status(self):
         with self.condition:
-            return dict(self.stats, stream_id=self.stream, **self.board_status(),
+            return dict(self.stats, **self.inbox.stats, **self.writer.status(),
+                        stream_id=self.inbox.stream, **self.board_status(),
                         semantic_online=self.monitor.online() if self.monitor is not None else None)
 
-    def _confirm_fall(self, frame, fall, inferred_ms):
-        # The worker holds the condition after checking the frame's stream identity.
-        if self.closed or self.monotonic() - frame.received_at > MAX_CANDIDATE_AGE_S:
-            return
-        low_since_us = fall.low_since_ms * 1000
-        last_upright_us = None if fall.last_upright_ms is None else fall.last_upright_ms * 1000
-        capture = (frame.boot, frame.stream, frame.us) if frame.source == 'camera' else None
-        event = self.store.create('fall', self.timeout, only_if_idle=True, capture=capture,
-                                  event_key=f'live:{frame.boot}:{frame.stream}:{frame.us}')
-        if event is None:
-            return
-        record = dict(id=event['id'], boot_id=frame.boot, stream_id=frame.stream,
-                      frame_us=frame.us, source=frame.source, low_since_us=low_since_us,
-                      last_upright_us=last_upright_us, captured_ms=frame.captured_ms,
-                      received_ms=frame.received_ms, inferred_ms=inferred_ms,
-                      evidence_reason='edgefallkit',
-                      created_ms=event['created_ms'], deadline_ms=event['deadline_ms'])
-        self.stats['last_event'] = record
-        print('CARE_LIVE_EVENT', json.dumps(record), flush=True)
+    def _publish(self, frame, observation, evidence, now):
+        """Commit only current results. Both downstream workers accept metadata without I/O."""
+        wall = self.store.clock()
+        inferred = int(wall * 1000)
+        self.observed_status = (pose_monitor_status(observation, evidence)
+                                if frame.source == 'camera' else None)
+        self.last_ok = now
+        self.stats.update(processed=self.stats['processed'] + 1, last_frame_us=frame.us,
+                          last_captured_ms=frame.captured_ms, last_stream_id=frame.stream,
+                          last_source=frame.source, last_received_ms=frame.received_ms,
+                          last_inferred_ms=inferred)
+        if self.monitor is not None:
+            self.monitor.observe(frame.boot, frame.stream, evidence, frame.us / 1e6, wall,
+                                 count_absence=frame.source == 'camera')
+        if observation.falls:
+            # All tracks on one image share the same household alert and clip key.
+            self.stats['fall_candidates'] += len(observation.falls)
+            fall = observation.falls[0]
+            self.stats['last_fall_candidate'] = dict(frame_us=frame.us, source=frame.source,
+                                                     reason='edgefallkit', track_id=fall.track_id)
+            self.writer.submit(frame, fall, inferred)
+            return self.stats['last_fall_candidate']
 
     def run(self, detector):
-        identity = previous_arrival = previous_source = None
+        generation = previous_arrival = None
         try:
             while True:
                 with self.condition:
-                    self.condition.wait_for(lambda: self.latest is not None or self.closed)
+                    self.condition.wait_for(lambda: self.inbox.latest is not None or self.closed)
                     if self.closed:
                         return
-                    frame, self.latest = self.latest, None
+                    frame, self.inbox.latest = self.inbox.latest, None
+                    if not self.inbox.current(frame, self.monotonic()):
+                        self.inbox.stats['dropped'] += 1
+                        generation = None
+                        continue
                 try:
+                    # Only this thread touches the mutable tracker. Neither the NPU
+                    # round trip nor the temporal model holds the admission lock.
+                    if (generation != frame.generation or
+                            frame.received_at - previous_arrival > HEARTBEAT_TIMEOUT_S):
+                        detector.reset()
                     result = self.infer(frame.jpeg)
-                    with self.condition:
-                        now = self.monotonic()
-                        age_ms = frame.received_ms - frame.captured_ms + (now - frame.received_at) * 1000
-                        current = (frame.boot, frame.stream)
-                        if (self.anchor is None or (self.anchor[0], self.stream) != current
-                                or age_ms > MAX_AGE_MS):
-                            self.stats['dropped'] += 1
-                            identity = None
-                            continue
-                        if (identity != current or previous_arrival is None or previous_source != frame.source or
-                                frame.received_at - previous_arrival > HEARTBEAT_TIMEOUT_S):
-                            detector.reset()
-                            identity = current
-                        previous_arrival = frame.received_at
-                        previous_source = frame.source
-                        result['t_ms'] = frame.us // 1000
-                        observation = detector.observe(result)
-                        evidence = presence_evidence(result) if frame.source == 'camera' else Evidence.UNKNOWN
-                        self.observed_status = (pose_monitor_status(observation, evidence)
-                                                if frame.source == 'camera' else None)
-                        inferred = int(self.store.clock() * 1000)
-                        self.last_ok = now
-                        self.stats.update(processed=self.stats['processed'] + 1, last_frame_us=frame.us,
-                                          last_captured_ms=frame.captured_ms, last_stream_id=frame.stream,
-                                          last_source=frame.source, last_received_ms=frame.received_ms,
-                                          last_inferred_ms=inferred)
-                        for fall in observation.falls:
-                            self.stats['fall_candidates'] += 1
-                            motion = dict(frame_us=frame.us, source=frame.source, reason='edgefallkit',
-                                          track_id=fall.track_id)
-                            self.stats['last_fall_candidate'] = motion
-                            print('CARE_FALL_CANDIDATE', json.dumps(motion), flush=True)
-                            self._confirm_fall(frame, fall, inferred)
-                        if self.monitor is not None:
-                            self.monitor.observe(*current, evidence, frame.us / 1e6, self.store.clock(),
-                                                 count_absence=frame.source == 'camera')
-                except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as error:
+                    result['t_ms'] = frame.us // 1000
+                    observation = detector.observe(result)
+                    evidence = presence_evidence(result) if frame.source == 'camera' else Evidence.UNKNOWN
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
                     self.infer.close()
-                    identity = None
+                    generation = None
                     with self.condition:
                         self.stats['failures'] += 1
-                        self.last_ok = self.observed_status = None
-                        if self.monitor is not None:
-                            self.monitor.reset()
+                        self._reset_observation()
                     print('CARE_POSE_ERROR', str(error), flush=True)
+                    continue
+                with self.condition:
+                    now = self.monotonic()
+                    if self.closed or not self.inbox.current(frame, now):
+                        self.inbox.stats['dropped'] += 1
+                        generation = None
+                        continue
+                    generation, previous_arrival = frame.generation, frame.received_at
+                    candidate = self._publish(frame, observation, evidence, now)
+                if candidate:
+                    print('CARE_FALL_CANDIDATE', json.dumps(candidate), flush=True)
         finally:
             self.infer.close()
 
     def close(self):
         with self.condition:
             self.closed = True
-            self.latest = None
+            self.inbox.discard()
             self.condition.notify()
         self.thread.join()
+        self.writer.close()
         if self.monitor is not None:
             self.monitor.close()

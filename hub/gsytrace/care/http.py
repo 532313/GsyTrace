@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import UUID
 
 from gsytrace.care.events import CareError, CareStore
+from gsytrace.care.frames import MAX_JPEG
 from gsytrace.care.page import CARE_PAGE
 
 BOARD = '/api/care/board'
@@ -32,6 +33,16 @@ def uuid_header(handler, key):
     if str(UUID(value)) != value:
         raise CareError(400, 'Invalid camera board ID.')
     return value
+
+
+def clock_header(handler):
+    if 'X-Gsy-Clock' not in handler.headers:
+        return None
+    value = one_header(handler, 'X-Gsy-Clock', r'[0-9a-f-]{36} [0-9]{1,18}')
+    boot, us = value.split()
+    if str(UUID(boot)) != boot:
+        raise CareError(400, 'Invalid clock data.')
+    return boot, int(us)
 
 
 def clip_length(handler):
@@ -69,23 +80,23 @@ class CareAPI:
             raise CareError(405, 'Request method not allowed.')
         if handler.headers.get_content_type() != 'image/jpeg':
             raise CareError(415, 'A JPEG frame is required.')
-        def header(key, pattern):
-            values = handler.headers.get_all(key, [])
-            if len(values) != 1 or not re.fullmatch(pattern, values[0]):
-                raise CareError(400, 'Invalid frame header.')
-            return values[0]
-        boot = header('X-Gsy-Boot-Id', r'[0-9a-f-]{36}')
-        stream = header('X-Gsy-Stream-Id', r'[0-9a-f-]{36}')
-        stamp = int(header('X-Gsy-Frame-Us', r'[0-9]{1,18}'))
-        source = header('X-Gsy-Source', r'camera|replay') if 'X-Gsy-Source' in handler.headers else None
-        if stamp <= 0 or str(UUID(boot)) != boot or str(UUID(stream)) != stream:
+        boot = uuid_header(handler, 'X-Gsy-Boot-Id')
+        stream = uuid_header(handler, 'X-Gsy-Stream-Id')
+        stamp = int(one_header(handler, 'X-Gsy-Frame-Us', r'[0-9]{1,18}'))
+        source = (one_header(handler, 'X-Gsy-Source', r'camera|replay')
+                  if 'X-Gsy-Source' in handler.headers else None)
+        if stamp <= 0:
             raise CareError(400, 'Invalid frame ID.')
+        sample = clock_header(handler)
+        if sample and (source != 'camera' or sample[0] != boot):
+            raise CareError(400, 'Invalid frame clock.')
         if handler.headers.get_all('Transfer-Encoding'):
             raise CareError(400, 'Invalid transfer encoding for the frame.')
-        size = int(header('Content-Length', r'[0-9]{1,7}'))
-        from gsytrace.care.stream import MAX_JPEG
+        size = int(one_header(handler, 'Content-Length', r'[0-9]{1,7}'))
         if not 4 <= size <= MAX_JPEG:
             raise CareError(413, 'Invalid frame size.')
+        # Measure arrival before reading the JPEG. A slow body must still age.
+        arrival = self.live.monotonic() if sample else None
         handler.connection.settimeout(2)
         try:
             jpeg = handler.rfile.read(size)
@@ -93,7 +104,8 @@ class CareAPI:
             raise CareError(408, 'Frame transfer did not finish.')
         if len(jpeg) != size or not jpeg.startswith(bytes.fromhex('ffd8')):
             raise CareError(400, 'Invalid frame.')
-        self.live.offer(boot, stream, stamp, jpeg, source)
+        self.live.offer(boot, stream, stamp, jpeg, source,
+                        clock=(sample[1], arrival) if sample else None)
         # Only a fully consumed, authenticated frame can keep the socket alive.
         # Restore the default for the next parse, so early rejections close it.
         protocol = handler.protocol_version
@@ -203,19 +215,11 @@ class CareAPI:
                 raise CareError(405, 'Family alerts are read-only.')
             if handler.command == 'GET':
                 if path == BOARD:
-                    sample = None
-                    clock = handler.headers.get_all('X-Gsy-Clock', [])
-                    if clock:
-                        if len(clock) != 1:
-                            raise CareError(400, 'Invalid clock data.')
-                        boot, mono = clock[0].split()
-                        if str(UUID(boot)) != boot or not re.fullmatch(r'[0-9]{1,18}', mono):
-                            raise CareError(400, 'Invalid clock data.')
-                        sample = (boot, int(mono))
+                    sample = clock_header(handler)
+                    if self.live is not None and sample:
+                        self.live.note_clock(*sample)
                     result = {'event': self.store.board()}
                     if self.live is not None:
-                        if sample:
-                            self.live.note_clock(*sample)
                         event = result['event']
                         if (event and event['state'] == 'cancelled' and
                                 self.store.clock() * 1000 - event['updated_ms'] > 120000):

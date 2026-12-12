@@ -8,6 +8,13 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 
+def database_busy(error):
+    # sqlite_errorname was added in Python 3.11.
+    name = getattr(error, 'sqlite_errorname', '')
+    return (name.startswith(('SQLITE_BUSY', 'SQLITE_LOCKED')) or
+            str(error) in ('database is locked', 'database table is locked', 'database is busy'))
+
+
 class CareError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
@@ -40,6 +47,12 @@ class CareStore:
             else:
                 conn.execute(self.event_schema)
             conn.execute("CREATE INDEX IF NOT EXISTS care_deadlines ON care_events(state, deadline_ms)")
+            # board() reads this index backwards, including SQLite's implicit rowid
+            # tie-breaker. Its first row is the oldest pending or newest past event.
+            conn.execute("""CREATE INDEX IF NOT EXISTS care_board_order ON care_events(
+                         CASE state WHEN 'pending' THEN 0 ELSE 1 END DESC,
+                         CASE WHEN state='pending' THEN created_ms END DESC, created_ms)
+                         WHERE source IN ('test','fall')""")
             conn.execute("""CREATE TABLE IF NOT EXISTS care_absence_episode (
                          id INTEGER PRIMARY KEY CHECK(id=1), event_id TEXT NOT NULL)""")
             conn.execute("""CREATE TABLE IF NOT EXISTS care_clips (
@@ -50,14 +63,31 @@ class CareStore:
             conn.execute("CREATE INDEX IF NOT EXISTS care_clip_stream ON care_clips(boot_id,stream_id,status)")
 
     @contextmanager
-    def transaction(self):
-        with closing(sqlite3.connect(self.db, timeout=5)) as conn, conn:
+    def transaction(self, *, timeout=5):
+        with closing(sqlite3.connect(self.db, timeout=timeout)) as conn, conn:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN IMMEDIATE")
             now = int(self.clock() * 1000)
             conn.execute("""UPDATE care_events SET state='notified', updated_ms=deadline_ms
                             WHERE state='pending' AND deadline_ms<=?""", (now,))
             yield conn, now
+
+    @contextmanager
+    def snapshot(self, *, timeout=5):
+        """Read deadlines and results in one snapshot, writing only if an alert is due."""
+        with closing(sqlite3.connect(self.db, timeout=timeout)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN")
+            first = conn.execute("""SELECT deadline_ms FROM care_events WHERE state='pending'
+                                    ORDER BY deadline_ms LIMIT 1""").fetchone()
+            now = int(self.clock() * 1000)
+            if first is None or first[0] > now:
+                yield conn, now
+                return
+        # Drop the read lock before competing with other writers. transaction()
+        # checks deadlines again under the write lock, including concurrent actions.
+        with self.transaction(timeout=timeout) as current:
+            yield current
 
     @staticmethod
     def present(row, now):
@@ -92,7 +122,8 @@ class CareStore:
                         VALUES (?,?,?,?,?,?,?)""", (event_id, event_key, source, state, now, deadline, now))
         return self.present(self.find(conn, event_id), now)
 
-    def create(self, source, timeout_s, event_key=None, *, only_if_idle=False, capture=None):
+    def create(self, source, timeout_s, event_key=None, *, only_if_idle=False, capture=None,
+               lock_timeout=5, check_deadline=None):
         if source not in ('test', 'fall') or type(timeout_s) is not int or not 1 <= timeout_s <= 3600:
             raise ValueError("expected test/fall and a confirmation window of 1..3600 seconds")
         if event_key is not None:
@@ -103,7 +134,7 @@ class CareStore:
                                        for key in (boot_id, stream_id))
                     or type(frame_us) is not int or not 0 < frame_us < 10**18):
                 raise ValueError("invalid fall capture identity")
-        with self.transaction() as (conn, now):
+        with self.transaction(timeout=lock_timeout) as (conn, now):
             row = self.existing_event(conn, event_key, source)
             if row:
                 return self.present(row, now)
@@ -111,6 +142,9 @@ class CareStore:
                     """SELECT 1 FROM care_events WHERE source IN ('test','fall')
                        AND state='pending' LIMIT 1""").fetchone():
                 return None
+            # The caller may have waited for a write lock across a system suspend.
+            if check_deadline is not None:
+                check_deadline()
             event = self.insert_event(conn, now, source, event_key, 'pending', now + timeout_s * 1000)
             if capture is not None:
                 conn.execute("INSERT INTO care_clips (id,boot_id,stream_id,frame_us) VALUES (?,?,?,?)",
@@ -146,7 +180,7 @@ class CareStore:
         return row
 
     def board(self):
-        with self.transaction() as (conn, now):
+        with self.snapshot() as (conn, now):
             row = conn.execute("""SELECT * FROM care_events WHERE source IN ('test','fall')
                    ORDER BY CASE state WHEN 'pending' THEN 0 ELSE 1 END,
                             CASE WHEN state='pending' THEN created_ms END ASC,
@@ -156,13 +190,13 @@ class CareStore:
             return None
 
     def family(self):
-        with self.transaction() as (conn, now):
+        with self.snapshot() as (conn, now):
             columns = """SELECT care_events.*, care_clips.status AS clip_status,
                          care_clips.complete AS clip_complete FROM care_events
                          LEFT JOIN care_clips USING(id)"""
             rows = conn.execute(columns + """ WHERE state IN ('notified','acknowledged')
-                                     ORDER BY created_ms DESC, care_events.rowid DESC""")
-            return [self.present(row, now) for row in rows]
+                                     ORDER BY created_ms DESC, care_events.rowid DESC""").fetchall()
+        return [self.present(row, now) for row in rows]
 
     @staticmethod
     def find_clip(conn, event_id, scope=None):
@@ -173,11 +207,11 @@ class CareStore:
         return clip
 
     def clip(self, event_id, scope=None):
-        with self.transaction() as (conn, _):
+        with self.snapshot() as (conn, _):
             return dict(self.find_clip(conn, event_id, scope))
 
     def clip_jobs(self, boot_id, stream_id):
-        with self.transaction() as (conn, _):
+        with self.snapshot() as (conn, _):
             rows = conn.execute("""SELECT care_clips.id,boot_id,stream_id,frame_us
                                    FROM care_clips JOIN care_events USING(id)
                                    WHERE boot_id=? AND stream_id=? AND status='queued'
@@ -215,8 +249,8 @@ class CareStore:
                 return self.present(row, now)
         raise CareError(409, "The alert state changed. Refresh and try again.")
 
-    def expire(self):
-        with self.transaction():
+    def expire(self, *, timeout=5):
+        with self.snapshot(timeout=timeout):
             pass
 
 

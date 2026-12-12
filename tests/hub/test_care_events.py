@@ -8,6 +8,7 @@ import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
+from uuid import uuid4
 
 from gsytrace.care.events import CareError, CareStore
 from gsytrace.care.http import CareAPI
@@ -21,6 +22,70 @@ class StoreTests(unittest.TestCase):
         self.db = Path(tmp.name) / 'care.db'
         self.now = 500.0
         self.store = CareStore(self.db, lambda: self.now)
+
+    def test_polls_read_committed_data_while_another_writer_holds_a_reservation(self):
+        scope = str(uuid4()), str(uuid4())
+        clip_id = self.store.create('fall', 20, capture=(*scope, 1000000))['id']
+        self.store.action(clip_id, 'help')
+        pending = self.store.create('test', 20)
+        with sqlite3.connect(self.db) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE care_events SET state='cancelled' WHERE id=?", (pending['id'],))
+            self.assertEqual(self.store.board(), pending)
+            self.assertEqual([item['id'] for item in self.store.family()], [clip_id])
+            self.assertEqual(self.store.clip(clip_id, scope)['status'], 'queued')
+            self.assertEqual([job['id'] for job in self.store.clip_jobs(*scope)], [clip_id])
+            with self.assertRaises(sqlite3.OperationalError):
+                self.store.create('fall', 20, lock_timeout=0)
+        self.assertEqual(self.store.board()['state'], 'cancelled')
+
+    def test_each_poll_applies_deadlines_before_returning_even_without_timer(self):
+        for poll in ('board', 'family', 'clip', 'clip_jobs'):
+            with self.subTest(poll=poll):
+                scope = str(uuid4()), str(uuid4())
+                event = self.store.create('fall', 20, capture=(*scope, 1000000))
+                self.now += 20
+                if poll == 'board':
+                    self.assertIsNone(self.store.board())
+                elif poll == 'family':
+                    self.assertEqual(self.store.family()[0]['id'], event['id'])
+                elif poll == 'clip':
+                    self.assertEqual(self.store.clip(event['id'], scope)['status'], 'queued')
+                else:
+                    self.assertEqual(self.store.clip_jobs(*scope)[0]['id'], event['id'])
+                with sqlite3.connect(self.db) as db:
+                    row = db.execute("SELECT state,updated_ms FROM care_events WHERE id=?", (event['id'],))
+                    self.assertEqual(row.fetchone(), ('notified', event['deadline_ms']))
+
+    def test_board_priority_and_receipt_order_with_equal_timestamps(self):
+        first = self.store.create('test', 20)
+        second = self.store.create('fall', 20)
+        self.now += 1
+        third = self.store.create('test', 20)
+        self.assertEqual(self.store.board()['id'], second['id'])
+        self.store.action(second['id'], 'cancel')
+        self.assertEqual(self.store.board()['id'], first['id'])
+        self.store.action(first['id'], 'help')
+        self.assertEqual(self.store.board()['id'], third['id'])
+        self.store.action(third['id'], 'cancel')
+        self.assertEqual(self.store.board()['id'], third['id'])
+        with self.store.transaction() as (db, now):
+            self.store.insert_event(db, now, 'fall', None, 'acknowledged', now)
+        self.assertIsNone(self.store.board())
+
+    def test_accept_loop_defers_a_locked_deadline_to_the_next_tick(self):
+        self.store.create('test', 5)
+        self.now += 6
+        with HubServer(('127.0.0.1', 0), QuietHandler, bind_and_activate=False) as server:
+            server.care = Mock(store=self.store)
+            with concurrent.futures.ThreadPoolExecutor(1) as pool, sqlite3.connect(self.db) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                pool.submit(server.service_actions).result(timeout=1)
+                self.assertEqual(writer.execute("SELECT state FROM care_events").fetchone(), ('pending',))
+            server.next_care_tick = 0
+            server.service_actions()
+            with sqlite3.connect(self.db) as db:
+                self.assertEqual(db.execute("SELECT state FROM care_events").fetchone(), ('notified',))
 
     def test_cancel_is_final_and_hidden_from_family(self):
         event = self.store.create('test', 5)

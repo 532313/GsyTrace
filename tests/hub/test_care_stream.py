@@ -3,16 +3,18 @@ from collections import deque
 from contextlib import closing
 from http.client import HTTPConnection
 import json
+import sqlite3
 from pathlib import Path
 import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from gsytrace.care.events import CareError, CareStore
 from gsytrace.care.edgefall.fall_core import TemporalMLP
+from gsytrace.care.edgefall_detector import EdgeFallCandidate, EdgeFallObservation
 from gsytrace.care.http import CareAPI
 from gsytrace.care.presence import Evidence, PresenceWindow
 from gsytrace.care.stream import ContinuousCare, presence_evidence
@@ -73,10 +75,20 @@ class StreamTests(unittest.TestCase):
                 self.fail('pose worker did not consume the frame')
             time.sleep(.002)
 
+    def wait_status(self, predicate):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            status = self.live.status()
+            if predicate(status):
+                return status
+            time.sleep(.002)
+        self.fail(f'expected stream state did not arrive: {self.live.status()}')
+
     def push(self, samples, source=None):
         for sample in samples:
             self.pose.samples.append(sample.copy())
             self.wait_frame(self.offer(source=source))
+        self.wait_status(lambda s: not s['event_writing'])
 
     def test_presence_is_independent_of_single_person_fall_tracking(self):
         self.assertIs(presence_evidence({'people': [{'score': .8}, {'score': .85}]}), Evidence.PRESENT)
@@ -287,6 +299,157 @@ class StreamTests(unittest.TestCase):
             self.wait_frame(stamp)
         self.assertIsNone(self.store.board())
 
+    def use_detector(self, detector):
+        self.live.close()
+        self.live = ContinuousCare(self.store, self.pose, monotonic=lambda: self.t,
+                                   detector_factory=lambda: detector)
+        self.addCleanup(self.live.close)
+        self.live.note_clock(self.boot, int(self.t * 1e6))
+
+    @staticmethod
+    def candidate():
+        return EdgeFallObservation(falls=(EdgeFallCandidate(1, 10125, 9600, 9300),))
+
+    def test_writer_lock_does_not_stop_inference_or_duplicate_the_event(self):
+        detector = Mock()
+        detector.observe.return_value = self.candidate()
+        self.use_detector(detector)
+        with closing(sqlite3.connect(self.store.db)) as blocker:
+            blocker.execute('BEGIN IMMEDIATE')
+            first = self.offer(source='camera')
+            self.wait_status(lambda s: s['event_retries'] > 0)
+            self.wait_frame(self.offer(source='camera'))
+            self.assertIsNone(self.store.board())
+            status = self.live.status()
+            self.assertTrue(status['event_writing'])
+            self.assertEqual(status['event_suppressed'], 1)
+            self.assertEqual(status['processed'], 2)
+            self.assertTrue(status['monitor_online'])
+            blocker.rollback()
+        status = self.wait_status(lambda s: not s['event_writing'])
+        self.assertEqual(status['event_failures'], 0)
+        self.assertEqual(status['failures'], 0)
+        self.assertEqual(status['last_event']['frame_us'], first)
+        event = self.store.board()
+        self.assertEqual(event['id'], status['last_event']['id'])
+        self.assertEqual(event['deadline_ms'] - event['created_ms'], 20000)
+        self.store.action(event['id'], 'help')
+        self.assertEqual(len(self.store.family()), 1)
+        self.assertEqual([job['frame_us'] for job in self.store.clip_jobs(self.boot, self.stream)], [first])
+
+    def test_stalled_writer_expires_without_restarting_pose_or_sending_late_alert(self):
+        detector = Mock()
+        detector.observe.return_value = self.candidate()
+        self.use_detector(detector)
+        with patch.object(self.pose, 'close') as close, closing(sqlite3.connect(self.store.db)) as blocker:
+            blocker.execute('BEGIN IMMEDIATE')
+            self.wait_frame(self.offer(source='camera'))
+            self.wait_status(lambda s: s['event_retries'] > 0)
+            self.t += 9
+            status = self.wait_status(lambda s: not s['event_writing'])
+            self.assertEqual(status['event_failures'], 1)
+            self.assertEqual(status['failures'], 0)
+            close.assert_not_called()
+        self.assertIsNone(self.store.board())
+        self.wait_frame(self.offer(source='camera'))
+        self.wait_status(lambda s: s['last_event'] is not None)
+        self.assertIsNotNone(self.store.board())
+
+    def test_storage_error_does_not_reset_pose_or_camera_status(self):
+        detector = Mock()
+        detector.observe.return_value = self.candidate()
+        self.use_detector(detector)
+        with patch.object(self.pose, 'close') as close, patch.object(
+                self.store, 'create', side_effect=sqlite3.OperationalError('disk I/O error')):
+            self.wait_frame(self.offer(source='camera'))
+            status = self.wait_status(lambda s: s['event_failures'] == 1)
+            self.assertTrue(status['monitor_online'])
+            self.assertEqual((status['event_retries'], status['failures']), (0, 0))
+            close.assert_not_called()
+
+    def test_switch_during_temporal_model_discards_old_fall_without_blocking_receive(self):
+        entered, release = threading.Event(), threading.Event()
+        detector = Mock()
+
+        def observe(result):
+            if not entered.is_set():
+                entered.set()
+                release.wait(3)
+                return self.candidate()
+            return EdgeFallObservation()
+
+        detector.observe.side_effect = observe
+        self.use_detector(detector)
+        self.addCleanup(release.set)
+        self.offer(source='camera')
+        self.assertTrue(entered.wait(2))
+        # Same boot and stream, but a replay interrupted the camera. Even
+        # if it was superseded before inference, the old result must expire.
+        self.offer(source='replay')
+        stamp = self.offer(source='camera')
+        self.assertFalse(self.live.online())
+        release.set()
+        self.wait_frame(stamp)
+        status = self.live.status()
+        self.assertEqual((status['processed'], status['dropped']), (1, 2))
+        self.assertEqual(status['fall_candidates'], 0)
+        self.assertEqual(detector.reset.call_count, 2)
+        self.assertIsNone(self.store.board())
+
+    def test_camera_clock_survives_without_panel_and_cannot_relabel_a_stale_frame(self):
+        self.t += 20
+        # Camera transport supplies its own send time. Only that clock, never
+        # the JPEG timestamp, can refresh a stale anchor.
+        for ix in range(160):
+            self.t += .125
+            now = int(self.t * 1e6)
+            clock = (now, self.t) if ix % 40 == 0 else None
+            self.live.offer(self.boot, self.stream, now - 10_000, b'jpeg', 'camera', clock=clock)
+        self.wait_frame(now - 10_000)
+        self.assertEqual(self.live.status()['accepted'], 160)
+        self.t += 5
+        now = int(self.t * 1e6)
+        with self.assertRaises(CareError):
+            self.live.offer(self.boot, self.stream, now - 2_000_000, b'jpeg', 'camera', clock=(now, self.t))
+        self.assertEqual(self.live.status()['rejected_stale'], 1)
+
+    def test_rejected_clock_cannot_retire_active_boot_or_corrupt_future_frames(self):
+        previous_boot = str(uuid4())
+        self.t = 11.
+        for boot, sample in [(previous_boot, (11_000_000, 9.9)),
+                             (previous_boot, (14_000_000, self.t)),
+                             (self.boot, (999_000_000, self.t))]:
+            with self.assertRaises(CareError):
+                self.live.offer(boot, self.stream, 11_000_000, b'jpeg', 'camera', clock=sample)
+        self.live.offer(self.boot, self.stream, 11_000_000, b'jpeg', 'camera')
+        self.wait_frame(11_000_000)
+
+    def test_late_inference_cannot_outlive_its_heartbeat(self):
+        self.pose.release.clear()
+        self.addCleanup(self.pose.release.set)
+        self.t += 14.9
+        self.live.offer(self.boot, self.stream, 24_900_000, b'jpeg', 'camera')
+        self.assertTrue(self.pose.entered.wait(2))
+        self.t += .2
+        self.pose.release.set()
+        status = self.wait_status(lambda s: s['dropped'] == 1)
+        self.assertEqual(status['processed'], 0)
+        self.assertFalse(status['monitor_online'])
+
+    def test_suspend_during_write_lock_rechecks_deadline_before_insert(self):
+        detector = Mock()
+        detector.observe.return_value = self.candidate()
+        self.use_detector(detector)
+        original = self.store.create
+        def suspend(*args, **kwargs):
+            self.t += 9
+            return original(*args, **kwargs)
+        with patch.object(self.store, 'create', side_effect=suspend):
+            self.offer(source='camera')
+            self.wait_status(lambda s: s['event_failures'] == 1)
+        self.assertIsNone(self.store.board())
+        self.assertEqual(self.store.family(), [])
+
     def test_frame_http_auth_and_receipt_expiry(self):
         server = HubServer(('127.0.0.1', 0), QuietHandler)
         board, family = '1234567890abcdefa', '1234567890abcdefb'
@@ -342,3 +505,13 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(request('GET','/api/care/board',board),
                          (200, {'event': None, 'monitor_online': False}))
         self.assertEqual(self.store.board()['state'], 'cancelled')
+        # A camera-only cold start must work without a GET from the display.
+        boot = str(uuid4())
+        headers = dict(h, **{'X-Gsy-Boot-Id':boot, 'X-Gsy-Clock':boot + ' 10000100'})
+        for extra in ({'X-Gsy-Source':'replay'}, {'X-Gsy-Clock':self.boot + ' 10000100'}):
+            self.assertEqual(request('POST', '/api/care/frame', board, {**headers, **extra}, jpeg)[0], 400)
+        self.assertEqual(request('POST', '/api/care/frame', family, headers, jpeg)[0], 401)
+        no_clock = {k:v for k,v in headers.items() if k != 'X-Gsy-Clock'}
+        self.assertEqual(request('POST', '/api/care/frame', board, no_clock, jpeg)[0], 409)
+        self.assertEqual(request('POST', '/api/care/frame', board, headers, jpeg)[0], 202)
+        self.wait_frame(10000001)

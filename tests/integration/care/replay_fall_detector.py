@@ -21,7 +21,8 @@ from uuid import uuid4
 
 from gsytrace.care.edgefall_detector import EdgeFallDetector
 from gsytrace.care.events import CareStore
-from gsytrace.care.stream import ContinuousCare, PosePipe
+from gsytrace.care.pose import PosePipe
+from gsytrace.care.stream import ContinuousCare
 
 
 ORIGIN_US = 60_000_000
@@ -109,9 +110,10 @@ def require_processed(live, expected, capture_us):
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
         status = live.status()
-        if status['failures'] or status['dropped']:
+        if status['failures'] or status['dropped'] or status['event_failures']:
             raise RuntimeError('Hub lost a frame during isolated pose replay')
-        if status['processed'] == expected and status['last_frame_us'] == capture_us:
+        if (status['processed'] == expected and status['last_frame_us'] == capture_us
+                and not status['event_writing']):
             return status
         time.sleep(.001)
     raise TimeoutError(f'Hub did not process capture at {capture_us} us')
@@ -202,7 +204,7 @@ def main():
     parser.add_argument('manifest', type=Path)
     parser.add_argument('--pose', type=Path)
     parser.add_argument('--model', type=Path)
-    parser.add_argument('--fps', type=int, default=15)
+    parser.add_argument('--fps', type=int, default=8)
     parser.add_argument('--verify-care', action='store_true', help='also replay into an isolated Hub database')
     parser.add_argument('--require-match', action='store_true', help='fail if a case violates its label')
     args = parser.parse_args()
